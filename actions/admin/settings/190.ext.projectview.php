@@ -118,6 +118,17 @@ return [
 					'default' => '/var/lib/roundcube/public_html/',
 					'save_method' => 'storeSettingField',
 				],
+				'ext_projectview_webmail_login' => [
+					'label' => [
+						'title' => Lang::t('Webmail direct login'),
+						'description' => Lang::t('The Webmail button in the mail box opens the mailbox in Roundcube without a password, for every admin who sees the customer in the Project View. Every use is logged. A cron job sets up a Dovecot master user (only reachable from this server), a Roundcube plugin and an entry at the end of Roundcube\'s config.inc.php; turning this off removes them again. Needs an https address under Settings › Panel › Webmail URL. Admins can then read the customers\' mail: only turn this on if your privacy policy covers it.'),
+					],
+					'settinggroup' => 'ext_projectview',
+					'varname' => 'webmail_login',
+					'type' => 'checkbox',
+					'default' => false,
+					'save_method' => 'storeSettingField',
+				],
 				'ext_projectview_mail_package_php_socket' => [
 					'label' => [
 						'title' => Lang::t('PHP-FPM socket for Roundcube'),

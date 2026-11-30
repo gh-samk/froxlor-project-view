@@ -17,6 +17,9 @@
  *   longer be renewed and would expire after three months. Postfix and
  *   Dovecot then serve the panel's certificate for all names again. The
  *   subdomains of the mail package stay — they belong to the customer now.
+ * - The webmail direct login is taken down: Dovecot master user, Roundcube
+ *   plugin and its activation block. Without the cron nobody maintains them,
+ *   and a master password should not stay behind.
  *
  * Only this repository's own code is loaded (connection.php, MailSni.php);
  * nothing from the Froxlor directory is included.
@@ -29,8 +32,10 @@ if (PHP_SAPI !== 'cli') {
 
 require __DIR__ . '/connection.php';
 require __DIR__ . '/../lib/Froxlor/Ext/ProjectView/MailSni.php';
+require __DIR__ . '/../lib/Froxlor/Ext/ProjectView/WebmailLogin.php';
 
 use Froxlor\Ext\ProjectView\MailSni;
+use Froxlor\Ext\ProjectView\WebmailLogin;
 
 /** File name of the must-use plugin (Froxlor\Ext\ProjectView\WordpressLogin::FILE). */
 const PV_LOGIN_PLUGIN = 'froxlor-project-view-login.php';
@@ -95,6 +100,23 @@ if (is_file($sni['postfix_map']) || is_file($sni['postfix_map'] . '.db') || is_f
 		}
 	} else {
 		echo "  Please repeat as root: mail SNI ({$sni['postfix_map']}, {$sni['dovecot_conf']}) is still set up\n";
+	}
+}
+
+// Roundcube's directory is a setting of the mail package.
+$stmt = $pdo->prepare("SELECT `value` FROM `panel_settings` WHERE `settinggroup` = 'ext_projectview' AND `varname` = 'mail_package_roundcube_dir'");
+$stmt->execute();
+$roundcubeDir = (string)$stmt->fetchColumn();
+$options = $roundcubeDir !== '' ? ['roundcube_dir' => $roundcubeDir] : [];
+if ($isRoot) {
+	$result = WebmailLogin::teardown($options);
+	if ($result !== 'not set up') {
+		echo "  Webmail direct login: $result\n";
+	}
+} else {
+	$defaults = WebmailLogin::DEFAULTS;
+	if (is_file($defaults['dovecot_conf'])) {
+		echo "  Please repeat as root: webmail direct login ({$defaults['dovecot_conf']}, the Roundcube plugin) is still set up\n";
 	}
 }
 

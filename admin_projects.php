@@ -38,6 +38,7 @@ use Froxlor\Ext\ProjectView\ProjectRepository;
 use Froxlor\Ext\ProjectView\ProjectStats;
 use Froxlor\Ext\ProjectView\ResourceMapper;
 use Froxlor\Ext\ProjectView\SubdomainSsl;
+use Froxlor\Ext\ProjectView\WebmailLogin;
 use Froxlor\Ext\ProjectView\WordpressCli;
 use Froxlor\Ext\ProjectView\WordpressJobs;
 use Froxlor\Ext\ProjectView\WordpressLogin;
@@ -914,6 +915,29 @@ if ($page == 'overview' || $page == 'projects') {
 				header('Location: ' . $url);
 				exit;
 
+			case 'webmail_login':
+				// The mailbox comes from this project's list, never from the form.
+				$mail = pv_find(ProjectRepository::getEmails($id), (int)Request::post('emailid'), Lang::t('This address'));
+				$secret = (string)Settings::Get('ext_projectview.webmail_login_secret_key');
+				if ((string)Settings::Get('ext_projectview.webmail_login') !== '1' || $secret === '') {
+					pv_error(Lang::t('Webmail direct login is not set up yet.'));
+				}
+				if (!$mail['has_account'] || (int)$mail['imap'] !== 1) {
+					pv_error(Lang::t('This address has no mailbox with IMAP access.'));
+				}
+				try {
+					// Target: only the admin's setting panel.webmail_url.
+					$url = WebmailLogin::link((string)Settings::Get('panel.webmail_url'), $secret, (string)$mail['email_full']);
+				} catch (Exception $e) {
+					pv_error($e->getMessage());
+				}
+				$log->logAction(FroxlorLogger::ADM_ACTION, LOG_WARNING, sprintf(
+					'Project View: webmail direct login to %s',
+					str_replace(["\r", "\n"], ' ', (string)$mail['email_full'])
+				));
+				header('Location: ' . $url);
+				exit;
+
 			/* ------------------------------------------------------- FTP */
 
 			case 'ftp_add':
@@ -991,6 +1015,9 @@ if ($page == 'overview' || $page == 'projects') {
 			'quota' => (int)Settings::Get('system.mail_quota_enabled') === 1,
 			'senders' => (int)Settings::Get('mail.enable_allow_sender') === 1,
 			'webmail_url' => (string)Settings::Get('panel.webmail_url'),
+			// On only once the cron has set it up (it creates the key).
+			'webmail_direct' => (string)Settings::Get('ext_projectview.webmail_login') === '1'
+				&& (string)Settings::Get('ext_projectview.webmail_login_secret_key') !== '',
 			'phpmyadmin_url' => (string)Settings::Get('panel.phpmyadmin_url'),
 			'adminer_url' => (string)Settings::Get('ext_projectview.adminer_url'),
 			'webftp_url' => (string)Settings::Get('panel.webftp_url'),

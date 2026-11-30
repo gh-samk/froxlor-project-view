@@ -37,6 +37,7 @@ Bootstrap's CSS variables and follow the light and dark variants.
 - [Redirects](#redirects)
 - [WordPress: updates, autologin, integrity check](#wordpress-updates-autologin-integrity-check)
 - [Certificates for subdomains and the mail package](#certificates-for-subdomains-and-the-mail-package)
+- [Webmail direct login (optional)](#webmail-direct-login-optional)
 - [Backup box (optional)](#backup-box-optional)
 - [Languages](#languages)
 - [Security model](#security-model)
@@ -393,6 +394,58 @@ SNI itself (setting `mail.sni_enabled`, upstream pull request
 froxlor/froxlor#1423). As soon as that setting exists and is on, Project View
 stands down: it writes no SNI files, removes its own ones cleanly and says so
 next to the mail package setting. The subdomains are still created.
+
+## Webmail direct login (optional)
+
+With the setting **Webmail direct login** (Settings › Project View, off by
+default) the *Webmail* button of a mailbox opens that mailbox in Roundcube
+without a password, in a new tab. It works for every admin who sees the
+customer in the Project View; no extra permission exists. Sending and filters
+(ManageSieve) work too. With the setting off, the button is a plain link to
+`panel.webmail_url`, as before. The webmail address must use https.
+
+**Privacy.** Admins can read the customers' mail through this. Every use is
+written to Froxlor's log (admin and mailbox, no secrets). Only turn it on if
+your privacy policy and your contracts cover it.
+
+**How it works.** The panel signs a link (Ed25519; mailbox, expiry after 60
+seconds, nonce) that points to `panel.webmail_url` and nothing else. The
+secret key is only in the Froxlor database (`panel_settings`). A small
+Roundcube plugin holds the public key, checks signature, expiry and a
+single-use nonce (a file in Roundcube's `temp_dir`) and logs in. For that
+session IMAP, SMTP and ManageSieve authenticate as a Dovecot master user with
+the mailbox as SASL authorization identity, so Roundcube keeps using the
+mailbox's normal user record. Everything else stays untouched.
+
+**What the cron changes** (as root, within a minute of turning the setting on;
+Roundcube's directory comes from the mail package setting):
+
+- `/etc/dovecot/conf.d/98-froxlor-project-view-master.conf` and
+  `/etc/dovecot/froxlor-project-view-master-users` (root:dovecot, 0640): a
+  master passdb that answers `continue`, so the normal passdb still has to
+  find the mailbox and allow the protocol. The master user may only log in from
+  127.0.0.1 and ::1; the password is random (32 bytes) and stored only as a
+  SHA512-CRYPT hash. `doveconf` checks the result before the reload, on an
+  error the old files come back and the cron retries after 15 minutes.
+  Dovecot 2.3 or 2.4 syntax follows `system.le_renew_services`.
+- The plugin `froxlor_project_view_login` in Roundcube's `plugins/` directory,
+  its `config.inc.php` (public key, master user, master password in plain text;
+  root and the web server's group only, 0640) and a block marked
+  `BEGIN/END froxlor-project-view webmail login` at the end of Roundcube's
+  `config.inc.php`.
+
+The link travels as a GET parameter and can therefore show up in the web
+server's log and the browser history; it is valid for 60 seconds and works
+once, so it is worthless afterwards. Opening a link ends a Roundcube session
+that is already open in the same browser.
+
+Turning the setting off, `uninstall.sh` and `migrations/remove.php` remove all
+of it and reload Dovecot. The plain-text master password is readable for the web server's group, so for
+everything running as that group. Run Roundcube in a PHP-FPM pool of its own,
+and do not turn the setting on with `mod_php` shared with customer code.
+
+The secret key stays in the database until
+`--purge`; note that Froxlor's settings export includes it.
 
 ## Backup box (optional)
 

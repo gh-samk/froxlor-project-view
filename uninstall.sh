@@ -5,6 +5,9 @@
 #   ./uninstall.sh /var/www/froxlor            remove the files only
 #   ./uninstall.sh /var/www/froxlor --purge    additionally drop the extension's tables
 #
+# The webmail direct login (Dovecot master user, Roundcube plugin) is taken
+# down by migrations/remove.php, which runs from here.
+#
 # Without --purge the assignments are kept: whoever removes the extension
 # only temporarily does not lose any work.
 #

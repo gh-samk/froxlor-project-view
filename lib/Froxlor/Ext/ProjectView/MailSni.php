@@ -539,7 +539,7 @@ class MailSni
 	}
 
 	/** Writes only if the content changed, atomically via a temporary file. */
-	private static function write(string $file, string $content, int $mode): bool
+	public static function write(string $file, string $content, int $mode): bool
 	{
 		if (is_file($file) && file_get_contents($file) === $content) {
 			chmod($file, $mode);

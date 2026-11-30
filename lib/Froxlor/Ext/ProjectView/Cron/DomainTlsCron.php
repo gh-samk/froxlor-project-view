@@ -6,6 +6,7 @@ use Froxlor\Cron\FroxlorCron;
 use Froxlor\Ext\ProjectView\MailPackage;
 use Froxlor\Ext\ProjectView\MailSni;
 use Froxlor\Ext\ProjectView\SubdomainSsl;
+use Froxlor\Ext\ProjectView\WebmailLogin;
 use Froxlor\FroxlorLogger;
 use Froxlor\Settings;
 
@@ -13,10 +14,11 @@ use Froxlor\Settings;
  * Certificates for subdomains and the mail package.
  *
  * Registered in cronjobs_run with interval "1 MINUTE" (see migrations).
- * Three independent steps; if one fails, the others still run:
+ * Four independent steps; if one fails, the others still run:
  * 1. Turn on Let's Encrypt for new subdomains (SubdomainSsl)
  * 2. Create and maintain the mail package (MailPackage)
  * 3. Hand the certificates of the e-mail domains and their mail./imap./smtp. subdomains to Postfix and Dovecot (MailSni)
+ * 4. Set up or take down the webmail direct login: Dovecot master user, Roundcube plugin (WebmailLogin)
  *
  * The certificates themselves are issued by Froxlor's Let's Encrypt cron.
  * Whatever is turned on here therefore gets its certificate in that cron's
@@ -91,6 +93,15 @@ class DomainTlsCron extends FroxlorCron
 			}
 		} catch (\Throwable $e) {
 			$log(LOG_WARNING, 'Mail SNI failed: ' . $e->getMessage());
+		}
+
+		try {
+			$result = WebmailLogin::run();
+			if (!in_array($result, ['unchanged', 'not set up'], true)) {
+				$log(str_starts_with($result, 'ERROR') ? LOG_ERR : LOG_NOTICE, 'Webmail direct login: ' . $result);
+			}
+		} catch (\Throwable $e) {
+			$log(LOG_WARNING, 'Webmail direct login failed: ' . $e->getMessage());
 		}
 	}
 }

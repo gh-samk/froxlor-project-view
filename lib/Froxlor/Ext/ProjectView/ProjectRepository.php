@@ -370,7 +370,7 @@ class ProjectRepository
 			SELECT `v`.`id`, `v`.`email`, `v`.`email_full`, `v`.`destination`, `v`.`popaccountid`,
 			       `v`.`iscatchall`, `v`.`description`, `v`.`spam_tag_level`, `v`.`spam_kill_level`,
 			       `v`.`rewrite_subject`, `v`.`bypass_spam`, `v`.`policy_greylist`,
-			       `u`.`quota`, `u`.`postfix`, `u`.`mboxsize`
+			       `u`.`quota`, `u`.`postfix`, `u`.`imap`, `u`.`mboxsize`
 			FROM `" . TABLE_MAIL_VIRTUAL . "` `v`
 			LEFT JOIN `" . TABLE_MAIL_USERS . "` `u` ON `u`.`id` = `v`.`popaccountid`
 			WHERE `v`.`domainid` = :id
