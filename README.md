@@ -85,6 +85,9 @@ current or future upstream namespace.
   the scan still runs, it just shows no "outdated" flag.
 * For the disk usage: `du` (base system). The database size is read by the
   cron via `information_schema` with Froxlor's MySQL root access.
+* For webmail direct login and mail SNI: `setpriv` (util-linux, base system on
+  Debian and Ubuntu). The Dovecot configuration is checked with `doveconf` as
+  the mail delivery user before anything is reloaded.
 * The file manager button appears as soon as a WebFTP address
   (`panel.webftp_url`) is set under Settings › Panel.
 * For WordPress updates and autologin additionally:
@@ -145,6 +148,11 @@ git pull && ./install.sh /var/www/froxlor
 overwrite the files because Froxlor does not know them, but an update that
 replaces the whole directory removes anything unknown. Running the installer
 again is cheap and makes that irrelevant.
+
+**After every update, send a test mail to one of your mailboxes from outside**
+(not from the server itself). Checks that run as root cannot see a Dovecot
+file the mail delivery user (vmail) cannot read; in 1.3.0 that rejected all
+incoming mail for days without any error message.
 
 ## Uninstall
 
@@ -220,12 +228,23 @@ Needs a Froxlor whose `Domains` command accepts a URL as document root of a
 main domain: 2.3.17 does, 2.3.13 refuses it ("The value for the field
 documentroot is not in the expected format").
 
-Writes go through `Domains::add` / `Domains::update`. The one exception is the
-redirect code: those commands have no parameter for it, so it is stored with
-Froxlor's own `Domain::updateRedirectOfDomain()` (the function `SubDomains`
-uses) and the vhost rebuild is requested explicitly. `phpenabled` is not sent
-on updates: `Domains::update` copies it to all subdomains of the domain, so
-leaving it out only prevents a change — existing values stay.
+Writes go through `Domains::add` and, for changes to an existing domain,
+`DomainUpdate::run()`, a thin wrapper around `Domains::update`. The one
+exception is the redirect code: those commands have no parameter for it, so it
+is stored with Froxlor's own `Domain::updateRedirectOfDomain()` (the function
+`SubDomains` uses) and the vhost rebuild is requested explicitly.
+
+`Domains::update` writes the main domain's values onto all its subdomains. The
+wrapper behaves like Froxlor's domain form with "apply special settings to
+subdomains" and "apply PHP configuration to subdomains" unticked: the
+subdomains' `specialsettings`, `ssl_specialsettings`, `include_specialsettings`
+and `phpsettingid` are read before the update and written back afterwards
+(also after an error or a fatal error), and a vhost rebuild is requested if
+anything had to be restored. Everything else Froxlor always inherits
+(`phpenabled`, open_basedir, FCGI settings, log flags, TLS settings, customer,
+deactivated, ...) is inherited as in Froxlor. Limitation: if someone changes
+one of the four fields on a subdomain at the very moment of the click (a
+window of seconds), that change is reset.
 
 ## WordPress: updates, autologin, integrity check
 
@@ -239,6 +258,18 @@ box.
 | Back up | Database and files (without uploads and caches) to `<backup dir>/<domain id>/<installation id>-<time>/` (`database.sql.gz`, `files.tar.gz`) |
 | Update everything / core / plugins / themes | **back up first** — if the backup fails, nothing is updated —, then `wp core update` + `update-db`, `plugin update --all`, `theme update --all`, then check |
 | Set up / remove autologin | adds or removes the one-time login plugin |
+
+Before and after every update job the site's front page and `wp-login.php` are
+requested over HTTP (directly to the domain's own IP and port, with the right
+Host header; only host names of the customer, never an IP address, no proxy).
+A redirect (3xx) is not followed and counts as "unknown". If a page that answered before (any HTTP status, including a redirect) returns 5xx or a fatal-error page, it is
+checked once more after 10 seconds; only if it is still broken the job ends as
+**failed**. That means: the update **was applied**, the site is broken, and
+**nothing is rolled back** — the log names the backup path for a manual
+restore. Normally the check takes under a second; in the worst case (site not
+answering) it adds about 100 seconds to an update job. It does not detect a
+blank white page with status 200, nor a certificate error (status 0, result
+"unknown").
 
 At most one job runs per installation at a time; a double click does not
 create anything twice. The last three backups per installation are kept
@@ -420,17 +451,21 @@ mailbox's normal user record. Everything else stays untouched.
 **What the cron changes** (as root, within a minute of turning the setting on;
 Roundcube's directory comes from the mail package setting):
 
-- `/etc/dovecot/conf.d/98-froxlor-project-view-master.conf` and
+- `/etc/dovecot/conf.d/98-froxlor-project-view-master.conf` (root, **0644**:
+  it holds no secret, and Postfix's `deliver` runs as vmail without the
+  dovecot group and must read it) and
   `/etc/dovecot/froxlor-project-view-master-users` (root:dovecot, 0640): a
   master passdb that answers `continue`, so the normal passdb still has to
   find the mailbox and allow the protocol. The master user may only log in from
   127.0.0.1 and ::1; the password is random (32 bytes) and stored only as a
-  SHA512-CRYPT hash. `doveconf` checks the result before the reload, on an
-  error the old files come back and the cron retries after 15 minutes.
+  SHA512-CRYPT hash. `doveconf -n` checks the result before the reload, once
+  as root and once as the delivery user (`system.vmail_uid` /
+  `system.vmail_gid`, via `setpriv`, no extra groups); on an error the old
+  files come back and the cron retries after 15 minutes.
   Dovecot 2.3 or 2.4 syntax follows `system.le_renew_services`.
 - The plugin `froxlor_project_view_login` in Roundcube's `plugins/` directory,
   its `config.inc.php` (public key, master user, master password in plain text;
-  root and the web server's group only, 0640) and a block marked
+  root and the group of Roundcube's own `config.inc.php`, 0640) and a block marked
   `BEGIN/END froxlor-project-view webmail login` at the end of Roundcube's
   `config.inc.php`.
 
@@ -440,9 +475,16 @@ once, so it is worthless afterwards. Opening a link ends a Roundcube session
 that is already open in the same browser.
 
 Turning the setting off, `uninstall.sh` and `migrations/remove.php` remove all
-of it and reload Dovecot. The plain-text master password is readable for the web server's group, so for
-everything running as that group. Run Roundcube in a PHP-FPM pool of its own,
-and do not turn the setting on with `mod_php` shared with customer code.
+of it and reload Dovecot.
+
+**Requirement: Roundcube runs under its own user and group** (its own PHP-FPM
+pool), not as the web server's group (`system.httpgroup`, usually `www-data`).
+The plain-text master password is readable for that group, and with a symlink
+in a docroot a customer could have Apache serve the file and read the master
+password of every mailbox. If the group of Roundcube's `config.inc.php` is the
+web server's group (or the web server user is a member of it, or it is the web server user's primary group), the cron refuses to set anything up, removes what an
+earlier run installed and reports an error; nothing is written until the
+webmail pool has its own user.
 
 The secret key stays in the database until
 `--purge`; note that Froxlor's settings export includes it.

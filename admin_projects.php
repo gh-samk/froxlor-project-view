@@ -31,6 +31,7 @@ use Froxlor\CurrentUser;
 use Froxlor\Cron\TaskId;
 use Froxlor\Database\Database;
 use Froxlor\Domain\Domain;
+use Froxlor\Ext\ProjectView\DomainUpdate;
 use Froxlor\Ext\ProjectView\Html;
 use Froxlor\Ext\ProjectView\Lang;
 use Froxlor\Ext\ProjectView\MailPackage;
@@ -429,7 +430,7 @@ if ($page == 'overview' || $page == 'projects') {
 		pv_command(function () use ($userinfo, $id, $target, $codeId, $targetChanged, $codeChanged) {
 			if ($targetChanged) {
 				// Only the changed parameter: everything else keeps its value.
-				Domains::getLocal($userinfo, ['id' => $id, 'documentroot' => $target])->update();
+				DomainUpdate::run($userinfo, ['id' => $id, 'documentroot' => $target]);
 				MailPackage::maintainForDomain($id);
 			}
 			if ($codeChanged) {
@@ -450,7 +451,7 @@ if ($page == 'overview' || $page == 'projects') {
 			// only prevents a change; the existing values stay. The redirect vhost
 			// does not use PHP anyway.
 			pv_command(function () use ($userinfo, $id, $target, $codeId) {
-				Domains::getLocal($userinfo, ['id' => $id, 'documentroot' => $target])->update();
+				DomainUpdate::run($userinfo, ['id' => $id, 'documentroot' => $target]);
 				pv_set_redirect_code($id, $codeId);
 				MailPackage::maintainForDomain($id);
 			}, $toRedirects, Lang::t('%s is now a redirect. It takes effect on the next cron run. The files stay on the disk.', $domain['domain']));
@@ -518,10 +519,10 @@ if ($page == 'overview' || $page == 'projects') {
 				}
 				$path = rtrim((string)$project['customer_docroot'], '/') . '/' . ($rest === '' ? '' : $rest . '/');
 				pv_command(function () use ($userinfo, $id, $path) {
-					Domains::getLocal($userinfo, [
+					DomainUpdate::run($userinfo, [
 						'id' => $id,
 						'documentroot' => $path,
-					])->update();
+					]);
 					MailPackage::maintainForDomain($id);
 				}, $backToProject, Lang::t('Document path saved. It takes effect on the next cron run.'));
 				break;
@@ -529,12 +530,13 @@ if ($page == 'overview' || $page == 'projects') {
 			case 'ssl_toggle':
 				$wanted = empty($project['letsencrypt']) ? 1 : 0;
 				pv_command(function () use ($userinfo, $id, $wanted) {
-					// Pass only letsencrypt: Domains::update resets every parameter
-					// that is not passed to the existing value.
-					Domains::getLocal($userinfo, [
+					// Pass only letsencrypt: Domains::update keeps the main domain's
+					// own values for parameters not passed. It does overwrite the
+					// subdomains' PHP and special settings, DomainUpdate undoes that.
+					DomainUpdate::run($userinfo, [
 						'id' => $id,
 						'letsencrypt' => $wanted,
-					])->update();
+					]);
 					MailPackage::maintainForDomain($id);
 					pv_check_ssl($id, ['letsencrypt' => $wanted]);
 				}, $backToProject, $wanted ? Lang::t('Let\'s Encrypt turned on.') : Lang::t('Let\'s Encrypt turned off.'));
@@ -560,7 +562,7 @@ if ($page == 'overview' || $page == 'projects') {
 					$ssl['letsencrypt'] = $ssl['ssl_redirect'] = $ssl['http2'] = 0;
 				}
 				pv_command(function () use ($userinfo, $id, $ssl) {
-					Domains::getLocal($userinfo, array_merge(['id' => $id], $ssl))->update();
+					DomainUpdate::run($userinfo, array_merge(['id' => $id], $ssl));
 					MailPackage::maintainForDomain($id);
 					pv_check_ssl($id, ['ssl_enabled' => $ssl['sslenabled'], 'letsencrypt' => $ssl['letsencrypt']]);
 				}, $backToProject, Lang::t('SSL settings saved. They take effect on the next cron run.'));

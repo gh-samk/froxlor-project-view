@@ -46,6 +46,8 @@ class MailSni
 		'postconf' => 'postconf',
 		'postfix_reload' => 'postfix reload',
 		'doveconf' => 'doveconf -n',
+		// null: built from system.vmail_uid / system.vmail_gid (see checkConfig()).
+		'doveconf_vmail' => null,
 		'dovecot_reload' => 'systemctl reload dovecot',
 	];
 
@@ -524,7 +526,7 @@ class MailSni
 	 */
 	private static function dovecotApply(array $o, ?string $before): string
 	{
-		[$code, $output] = self::command($o['doveconf']);
+		[$code, $output] = self::checkConfig($o);
 		if ($code !== 0) {
 			if ($before === null) {
 				unlink($o['dovecot_conf']);
@@ -536,6 +538,35 @@ class MailSni
 		[$code, $output] = self::command($o['dovecot_reload']);
 
 		return $code === 0 ? 'reloaded' : 'ERROR: dovecot reload: ' . $output;
+	}
+
+	/**
+	 * doveconf -n as root and then as the delivery user. Incident 1.3.0: a
+	 * configuration file unreadable for vmail passed the root check, but
+	 * Postfix's deliver (vmail, no extra groups) failed with exit 89 and
+	 * rejected all incoming mail for days.
+	 *
+	 * @param array $o options with doveconf and doveconf_vmail (null: from Froxlor's settings)
+	 * @return array{0:int, 1:string} exit code and output on one line
+	 */
+	public static function checkConfig(array $o): array
+	{
+		[$code, $output] = self::command($o['doveconf']);
+		if ($code !== 0) {
+			return [$code, $output];
+		}
+		$command = $o['doveconf_vmail'] ?? null;
+		if ($command === null) {
+			$uid = (int)Settings::Get('system.vmail_uid');
+			$gid = (int)Settings::Get('system.vmail_gid');
+			if ($uid < 1 || $gid < 1) {
+				return [1, 'system.vmail_uid / system.vmail_gid not set, cannot check as delivery user'];
+			}
+			$command = 'setpriv --reuid=' . $uid . ' --regid=' . $gid . ' --clear-groups ' . $o['doveconf'];
+		}
+		[$code, $output] = self::command($command);
+
+		return [$code, $code === 0 ? $output : 'as delivery user: ' . $output];
 	}
 
 	/** Writes only if the content changed, atomically via a temporary file. */

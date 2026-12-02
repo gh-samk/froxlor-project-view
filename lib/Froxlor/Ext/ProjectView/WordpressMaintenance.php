@@ -30,6 +30,15 @@ class WordpressMaintenance
 	/** Time limit for verify-checksums, which hashes every file and downloads checksums. */
 	private const VERIFY_TIME_LIMIT = 300;
 
+	/** Jobs that change code and are therefore checked over HTTP afterwards. */
+	private const UPDATE_JOBS = ['update_core', 'update_plugins', 'update_themes', 'update_all'];
+
+	/** WordPress' fatal-error page and PHP's own fatal/parse error output (English and German). */
+	private const FATAL_PATTERN = '/critical error on (this|your) website|kritischen? Fehler auf (deiner|dieser|Ihrer) Website|<b>(Fatal|Parse) error<\/b>:/i';
+
+	private const PROBE_TIME_LIMIT = 15;
+	private const PROBE_BODY_LIMIT = 65536;
+
 	private array $install;
 	private WordpressCli $cli;
 	private array $log = [];
@@ -47,6 +56,9 @@ class WordpressMaintenance
 	public function run(string $type): array
 	{
 		try {
+			// WP-CLI runs with --skip-plugins --skip-themes and never loads the
+			// updated code, so only the real web server shows a broken site.
+			$before = in_array($type, self::UPDATE_JOBS, true) ? $this->probe() : null;
 			switch ($type) {
 				case 'check':
 					$this->check();
@@ -85,6 +97,9 @@ class WordpressMaintenance
 				default:
 					throw new RuntimeException(Lang::t('Unknown job: %s', $type));
 			}
+			if ($before !== null) {
+				$this->verify($before);
+			}
 			$this->note(Lang::t('Done.'));
 
 			return [true, $this->text(), $this->backupPath];
@@ -96,6 +111,206 @@ class WordpressMaintenance
 
 			return [false, $this->text(), $this->backupPath];
 		}
+	}
+
+	/**
+	 * Fetches the front page and wp-login.php from THIS server: the connection
+	 * is forced to an IP and port of the domain itself (CURLOPT_RESOLVE), because
+	 * the domain's public DNS may point elsewhere. Only host names of the customer
+	 * are requested (see probeTarget()); the host name still goes into SNI, the
+	 * Host header and the certificate check.
+	 *
+	 * @return array<int, array{url:string, status:int, fatal:bool}> empty if
+	 *         the check could not be set up (no address, no IP, no curl)
+	 */
+	protected function probe(): array
+	{
+		// The safety net must never block an update: any failure means "cannot tell".
+		try {
+			return $this->probePages();
+		} catch (\Throwable $e) {
+			error_log('project view: HTTP check of ' . ($this->install['siteurl'] ?? '?') . ' failed: ' . $e->getMessage());
+
+			return [];
+		}
+	}
+
+	private function probePages(): array
+	{
+		if (!function_exists('curl_init')) {
+			return [];
+		}
+		$domainId = (int)$this->install['domainid'];
+		$stmt = Database::prepare("
+			SELECT `i`.`ip`, `i`.`port`
+			FROM `" . TABLE_DOMAINTOIP . "` `m`
+			INNER JOIN `" . TABLE_PANEL_IPSANDPORTS . "` `i` ON `i`.`id` = `m`.`id_ipandports`
+			WHERE `m`.`id_domain` = :id
+		");
+		// showerror=false: an SQL error must not end the cron in die(). pexecute returns nothing, so a failure shows as an empty fetch.
+		Database::pexecute($stmt, ['id' => $domainId], false);
+		$ipPorts = $stmt->fetchAll(\PDO::FETCH_ASSOC);
+		if (!$ipPorts) {
+			return [];
+		}
+		$target = self::probeTarget(
+			(string)($this->install['siteurl'] ?? ''),
+			ProjectRepository::customerHostsForDomain($domainId, false),
+			$ipPorts
+		);
+		if ($target === null) {
+			return [];
+		}
+
+		$pages = [];
+		foreach (['/', '/wp-login.php'] as $path) {
+			$pages[] = self::fetch($target['base'] . $path, $target['host'], $target['port'], $target['ip']);
+		}
+
+		return $pages;
+	}
+
+	/**
+	 * Decides where the check may connect: the normalized siteurl, whose host is
+	 * a name of this customer (no IP literal, no numeric host that libcurl
+	 * would read as an address) and whose port is one this domain is served on.
+	 *
+	 * @param string[] $customerHosts lower-case host names of the customer
+	 * @param array<int, array{ip:string, port:mixed}> $ipPorts addresses of the domain
+	 * @return array{base:string, host:string, port:int, ip:string}|null
+	 */
+	public static function probeTarget(string $siteurl, array $customerHosts, array $ipPorts): ?array
+	{
+		$base = WordpressLogin::normalizeSiteUrl($siteurl);
+		$parts = $base === null ? false : parse_url($base);
+		if (!is_array($parts) || empty($parts['host']) || empty($parts['scheme'])) {
+			return null;
+		}
+		$host = strtolower($parts['host']);
+		if (filter_var($host, FILTER_VALIDATE_IP) !== false || !preg_match('/[a-z]/', $host)) {
+			return null;
+		}
+		$known = false;
+		foreach ($customerHosts as $allowed) {
+			if ($host === $allowed || str_ends_with($host, '.' . $allowed)) {
+				$known = true;
+				break;
+			}
+		}
+		if (!$known) {
+			return null;
+		}
+		$port = (int)($parts['port'] ?? ($parts['scheme'] === 'https' ? 443 : 80));
+		foreach ($ipPorts as $row) {
+			if ((int)$row['port'] === $port && filter_var($row['ip'], FILTER_VALIDATE_IP) !== false && !in_array($row['ip'], ['0.0.0.0', '::'], true)) {
+				return ['base' => rtrim($base, '/'), 'host' => $host, 'port' => $port, 'ip' => $row['ip']];
+			}
+		}
+
+		return null; // wildcard entries cannot be connected to
+	}
+
+	/** @return array{url:string, status:int, fatal:bool} status 0 = no answer */
+	private static function fetch(string $url, string $host, int $port, string $ip): array
+	{
+		$body = '';
+		$ch = curl_init($url);
+		curl_setopt_array($ch, [
+			CURLOPT_RESOLVE => [$host . ':' . $port . ':' . (str_contains($ip, ':') ? '[' . $ip . ']' : $ip)],
+			CURLOPT_TIMEOUT => self::PROBE_TIME_LIMIT,
+			CURLOPT_CONNECTTIMEOUT => 5,
+			CURLOPT_PROXY => '',
+			CURLOPT_NOPROXY => '*',
+			CURLOPT_FOLLOWLOCATION => false, // a redirect target may live on another server
+			CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
+			CURLOPT_USERAGENT => 'froxlor-project-view/health-check',
+			CURLOPT_WRITEFUNCTION => static function ($ch, $chunk) use (&$body) {
+				$body .= $chunk;
+
+				return strlen($body) > self::PROBE_BODY_LIMIT ? 0 : strlen($chunk);
+			},
+		]);
+		curl_exec($ch);
+		$status = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+
+		return ['url' => $url, 'status' => $status, 'fatal' => (bool)preg_match(self::FATAL_PATTERN, $body)];
+	}
+
+	/** 'ok', 'broken' (5xx or fatal-error page) or 'unknown' (no answer, or a redirect that is not followed). 401/403/404 count as reachable. */
+	public static function pageState(array $page): string
+	{
+		if ($page['status'] === 0 || ($page['status'] >= 300 && $page['status'] < 400)) {
+			return 'unknown';
+		}
+
+		return $page['status'] >= 500 || $page['fatal'] ? 'broken' : 'ok';
+	}
+
+	/**
+	 * Compares the pages before and after an update.
+	 *
+	 * @return string 'failed' (worked before, broken now), 'already_broken'
+	 *                (was broken before, still is), 'unknown' (cannot tell) or 'ok'
+	 */
+	public static function assess(array $before, array $after): string
+	{
+		if ($before === [] || count($before) !== count($after)) {
+			return 'unknown';
+		}
+		$verdict = 'ok';
+		foreach ($after as $i => $page) {
+			$now = self::pageState($page);
+			$was = self::pageState($before[$i]);
+			// A redirect (3xx) before is 'unknown', but it did answer: a 5xx now is a regression.
+			if ($now === 'broken' && $was !== 'broken' && $before[$i]['status'] > 0) {
+				return 'failed';
+			}
+			if ($now === 'broken' && $was === 'broken') {
+				if ($verdict === 'ok') {
+					$verdict = 'already_broken';
+				}
+			} elseif (($now === 'unknown' || ($now === 'broken' && $was === 'unknown'))) {
+				$verdict = 'unknown';
+			}
+		}
+
+		return $verdict;
+	}
+
+	/** Throws if the update broke the site; other outcomes are only logged. */
+	protected function verify(array $before): void
+	{
+		$after = $this->probe();
+		if (self::assess($before, $after) === 'failed') {
+			// A site can answer 5xx briefly while PHP-FPM or the cache restarts.
+			$this->pause(10);
+			$after = $this->probe();
+		}
+		foreach ($after as $page) {
+			$this->note(Lang::t('HTTP check %s: status %d%s', $page['url'], $page['status'], $page['fatal'] ? Lang::t(' (fatal error page)') : ''));
+		}
+		switch (self::assess($before, $after)) {
+			case 'failed':
+				$list = [];
+				foreach ($after as $page) {
+					$list[] = $page['url'] . ' → ' . $page['status'] . ($page['fatal'] ? Lang::t(' (fatal error page)') : '');
+				}
+				throw new RuntimeException(Lang::t(
+					'The update was applied, but the website no longer works (%s). Nothing was rolled back automatically.',
+					implode(', ', $list)
+				));
+			case 'already_broken':
+				$this->note(Lang::t('Note: the website already returned an error before the update.'));
+				break;
+			case 'unknown':
+				$this->note(Lang::t('Note: the website could not be checked over HTTP, so the result of the update is unverified.'));
+				break;
+		}
+	}
+
+	protected function pause(int $seconds): void
+	{
+		sleep($seconds);
 	}
 
 	private function core(): void

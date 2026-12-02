@@ -49,6 +49,7 @@ class WebmailLogin
 		'users_file' => '/etc/dovecot/froxlor-project-view-master-users',
 		'dovecot_group' => 'dovecot',
 		'doveconf' => 'doveconf -n',
+		'doveconf_vmail' => null,
 		'dovecot_reload' => 'systemctl reload dovecot',
 		'plugin_source' => __DIR__ . '/roundcube/froxlor_project_view_login.php',
 	];
@@ -167,6 +168,7 @@ class WebmailLogin
 		$dir = (string)Settings::Get('ext_projectview.mail_package_roundcube_dir');
 		$o = self::options($options + ($dir !== '' ? ['roundcube_dir' => $dir] : []));
 		$now ??= time();
+		self::repairMode($o);
 
 		if ((string)Settings::Get('ext_projectview.webmail_login') !== '1') {
 			return self::teardown($o);
@@ -206,6 +208,20 @@ class WebmailLogin
 		$group = filegroup($rcConfig);
 		if ($group === false || $group === 0) {
 			return 'ERROR: ' . $rcConfig . ' has no group of the web server; the plugin configuration could not be handed over';
+		}
+		// Apache runs customer code (symlinks in a docroot) and could serve
+		// the file: its group must never read the master password. Anything
+		// installed earlier is taken down, as its password may be exposed.
+		$name = posix_getgrgid($group)['name'] ?? '';
+		$httpGroup = (string)Settings::Get('system.httpgroup');
+		$httpUser = (string)Settings::Get('system.httpuser') ?: 'www-data';
+		if ($group === 33 || $name === 'www-data' || ($httpGroup !== '' && $group === (posix_getgrnam($httpGroup)['gid'] ?? null))
+			|| in_array($httpUser, posix_getgrgid($group)['members'] ?? [], true)
+			|| (int)(posix_getpwnam($httpUser)['gid'] ?? -1) === $group) {
+			$removed = self::teardown($o);
+
+			return 'ERROR: Roundcube runs as the web server group (' . $name . '), which would make the master password readable for customer websites; give the webmail PHP pool its own user and group'
+				. (str_starts_with($removed, 'ERROR') ? '; ' . $removed : '');
 		}
 		$source = @file_get_contents($o['plugin_source']);
 		if ($source === false || $source === '') {
@@ -261,12 +277,12 @@ class WebmailLogin
 		try {
 			$changed = false;
 			foreach ($files as $file => $content) {
-				$changed = MailSni::write($file, $content, 0640) || $changed;
-				self::group($file, $o['dovecot_group']);
+				$changed = MailSni::write($file, $content, self::mode($file, $o)) || $changed;
+				$file === $o['users_file'] && self::group($file, $o['dovecot_group']);
 			}
 			$failure = null;
 			if ($changed) {
-				[$code, $output] = self::command($o['doveconf']);
+				[$code, $output] = MailSni::checkConfig($o);
 				if ($code !== 0) {
 					$failure = 'ERROR: doveconf: ' . $output;
 				} else {
@@ -278,11 +294,17 @@ class WebmailLogin
 			$failure = 'ERROR: ' . self::oneLine($e->getMessage());
 		}
 		if ($failure !== null) {
+			// Per file: an exception at one must not leave the others in the new state.
+			$errors = [];
 			foreach ($before as $file => $content) {
-				$content === null ? @unlink($file) : MailSni::write($file, $content, 0640);
-				is_file($file) && @chgrp($file, (string)$o['dovecot_group']);
+				try {
+					$content === null ? @unlink($file) : MailSni::write($file, $content, self::mode($file, $o));
+					$content !== null && $file === $o['users_file'] && self::group($file, $o['dovecot_group']);
+				} catch (\Throwable $e) {
+					$errors[] = self::oneLine($e->getMessage());
+				}
 			}
-			return $failure;
+			return $failure . ($errors ? '; rollback: ' . implode('; ', $errors) : '');
 		}
 		if ($changed) {
 			$result = 'applied';
@@ -411,6 +433,25 @@ class WebmailLogin
 	private static function options(array $options): array
 	{
 		return array_merge(self::DEFAULTS, $options);
+	}
+
+	/**
+	 * Only the master users file holds a secret. The Dovecot configuration
+	 * must stay world-readable: Postfix runs deliver as vmail without the
+	 * dovecot group, and doveconf has to read every include file.
+	 */
+	private static function mode(string $file, array $o): int
+	{
+		return $file === $o['users_file'] ? 0640 : 0644;
+	}
+
+	/** A configuration made 0640 by 1.3.0 stays unreadable for vmail even if this run stops early: fix it first, never through a link. */
+	private static function repairMode(array $o): void
+	{
+		$file = $o['dovecot_conf'];
+		if (is_file($file) && !is_link($file)) {
+			@chmod($file, 0644);
+		}
 	}
 
 	private static function group(string $file, int|string|null $group): void

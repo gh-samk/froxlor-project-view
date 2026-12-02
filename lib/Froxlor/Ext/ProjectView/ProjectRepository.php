@@ -539,7 +539,7 @@ class ProjectRepository
 	 * standard subdomain lives there: a page on such a host would receive the
 	 * panel's session cookie.
 	 */
-	public static function customerHostsForDomain(int $domainid): array
+	public static function customerHostsForDomain(int $domainid, bool $showerror = true): array
 	{
 		$stmt = Database::prepare("
 			SELECT `siblings`.`domain`, `siblings`.`domain_ace`
@@ -547,7 +547,7 @@ class ProjectRepository
 			INNER JOIN `" . TABLE_PANEL_DOMAINS . "` `siblings` ON `siblings`.`customerid` = `d`.`customerid`
 			WHERE `d`.`id` = :id
 		");
-		Database::pexecute($stmt, ['id' => $domainid]);
+		Database::pexecute($stmt, ['id' => $domainid], $showerror);
 
 		$hosts = [];
 		while ($row = $stmt->fetch(\PDO::FETCH_ASSOC)) {
