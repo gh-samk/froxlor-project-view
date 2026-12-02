@@ -42,13 +42,25 @@ use RuntimeException;
  *   code. That shrinks the attack surface and helps exactly when a plugin has
  *   broken the site.
  * - After realpath, the path must lie inside the customer directory.
+ * - Customer code runs in its own transient systemd service (systemd-run
+ *   --wait --pipe) with MemoryMax, TasksMax and /run/lock made inaccessible.
+ *   prlimit does not do that: RLIMIT_AS limits address space, not RAM,
+ *   RLIMIT_NPROC counts all processes of the uid, and neither can keep the
+ *   customer from creating files in the world-writable /run/lock — where a
+ *   forged froxlor_tasks.lock would silently stop Froxlor's vHost and
+ *   certificate crons. The service also leaves cron.service's cgroup, so a
+ *   fork storm cannot exhaust the cron's task limit, and when the main
+ *   process ends systemd kills every leftover process of the unit — setsid
+ *   no longer escapes. Without systemd the call degrades to prlimit only
+ *   (lower address space, --nproc) and isolated() is false; the job log says so.
  * - Every call has a time limit, a hard deadline and caps on the stdout and
  *   stderr that are read — a customer process cannot hold up the cron or fill
  *   its memory. Known limit: `timeout` and the deadline kill the process
  *   group of the call. A customer process that detaches into a new session
- *   (setsid) escapes both and keeps running — with the customer's own rights
- *   only, like any process the customer could start from their website. The
- *   cron neither waits for it nor reads from it.
+ *   (setsid) escapes both and keeps running (without systemd; in the unit
+ *   it is ended with the unit) — with the customer's own rights only, like
+ *   any process the customer could start from their website. The cron
+ *   neither waits for it nor reads from it.
  */
 class WordpressCli
 {
@@ -70,11 +82,31 @@ class WordpressCli
 	/** Parent directory of the WP-CLI home directories; owned by root, 0711. */
 	private const HOME_BASE = '/var/lib/froxlor-project-view/wpcli';
 
-	/** The only environment customer processes get (plus HOME and WP-CLI variables). */
 	/** Address space (bytes) and largest file a customer process may use. */
 	private const MEMORY_LIMIT = 4294967296;
 	private const FILE_SIZE_LIMIT = 8589934592;
 
+	/**
+	 * Without systemd nothing else caps RAM or processes: lower address space and
+	 * a process limit per uid. RLIMIT_NPROC counts every process of the uid —
+	 * the customer's PHP-FPM workers included — so it is generous (a pool with
+	 * 50 workers still leaves room) and only stops a real fork storm.
+	 */
+	private const FALLBACK_MEMORY_LIMIT = 2147483648;
+	private const FALLBACK_PROCESS_LIMIT = 1024;
+
+	/**
+	 * Properties of the transient systemd service. The unit is killed shortly
+	 * after the time limit (see asCustomerPrefix()), whatever it still runs.
+	 */
+	private const UNIT_PROPERTIES = [
+		// MemorySwapMax=0: otherwise customer code fills the swap and the whole server thrashes.
+		// IgnoreSIGPIPE=no: systemd services ignore SIGPIPE by default, so a producer would
+		// keep running after the reader (head -c at the backup cap) is gone.
+		'MemoryMax=1G', 'MemorySwapMax=0', 'TasksMax=128', 'InaccessiblePaths=-/run/lock', 'IgnoreSIGPIPE=no',
+	];
+
+	/** The only environment customer processes get (plus HOME and WP-CLI variables). */
 	private const ENVIRONMENT = [
 		'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
 		'LANG=C.UTF-8',
@@ -99,6 +131,9 @@ class WordpressCli
 	private int $gid;
 	private string $wpcli;
 	private string $home;
+	private bool $isolated = false;
+	/** Name of the systemd service of the call being prepared (null without systemd); see kill(). */
+	private ?string $unit = null;
 
 	private function __construct(string $path, int $uid, int $gid, string $wpcli)
 	{
@@ -168,7 +203,21 @@ class WordpressCli
 			throw new RuntimeException(Lang::t('There is no wp-config.php in the installation.'));
 		}
 
-		return new self($path, (int)$customer['guid'], (int)$customer['guid'], $wpcli);
+		$cli = new self($path, (int)$customer['guid'], (int)$customer['guid'], $wpcli);
+		$cli->isolated = self::systemdAvailable();
+
+		return $cli;
+	}
+
+	/** Do customer processes run in their own systemd service (memory, process and /run/lock limits)? */
+	public function isolated(): bool
+	{
+		return $this->isolated;
+	}
+
+	private static function systemdAvailable(): bool
+	{
+		return is_dir('/run/systemd/system') && self::exists('systemd-run');
 	}
 
 	/** The physical installation path as checked by forInstall() (realpath). */
@@ -217,7 +266,7 @@ class WordpressCli
 			$line .= ' | gzip' . self::targetRedirect($gzipTarget, $targetMaxBytes);
 		}
 
-		return self::finish(self::start($line, null, $seconds), $gzipTarget, $targetMaxBytes);
+		return self::finish(self::start($line, null, $seconds, $this->unit), $gzipTarget, $targetMaxBytes);
 	}
 
 	/**
@@ -242,7 +291,7 @@ class WordpressCli
 			$line .= self::targetRedirect($outputTarget, $targetMaxBytes);
 		}
 
-		return self::finish(self::start($line, $input, $seconds), $outputTarget, $targetMaxBytes);
+		return self::finish(self::start($line, $input, $seconds, $this->unit), $outputTarget, $targetMaxBytes);
 	}
 
 	/**
@@ -258,18 +307,43 @@ class WordpressCli
 	}
 
 	/**
-	 * timeout → setpriv (privilege drop) → env -i (scrubbed environment) →
-	 * bash ENTER_SCRIPT (verified cd into the installation) → command.
+	 * [systemd-run] → timeout → setpriv (privilege drop) → env -i (scrubbed
+	 * environment) → bash ENTER_SCRIPT (verified cd into the installation) →
+	 * command.
+	 *
+	 * --wait --pipe: the call stays synchronous, stdin/stdout/stderr are the
+	 * caller's own descriptors (so redirects and pipes of the outer shell
+	 * work), and the exit code of timeout comes back as systemd-run's.
+	 * RuntimeMaxSec is the backstop behind timeout (TERM, then KILL after 30 s).
 	 */
 	private function asCustomerPrefix(int $seconds, array $extraEnvironment = []): array
 	{
+		$unit = [];
+		$this->unit = null;
+		if ($this->isolated) {
+			// Own name so that kill() can stop exactly this service. --expand-environment=no:
+			// systemd-run would otherwise expand $VAR and %-specifiers in the arguments.
+			$this->unit = 'froxlor-pv-' . bin2hex(random_bytes(8));
+			$unit = ['systemd-run', '--quiet', '--wait', '--pipe', '--collect', '--no-ask-password', '--expand-environment=no', '--unit=' . $this->unit, '--property=RuntimeMaxSec=' . ($seconds + 45)];
+			foreach (self::UNIT_PROPERTIES as $property) {
+				$unit[] = '--property=' . $property;
+			}
+			$unit[] = '--';
+		}
+
+		// Without the unit: lower address space and a process limit instead.
+		$limits = $this->isolated
+			? ['--as=' . self::MEMORY_LIMIT]
+			: ['--as=' . self::FALLBACK_MEMORY_LIMIT, '--nproc=' . self::FALLBACK_PROCESS_LIMIT];
+
 		return array_merge(
+			$unit,
 			[
 				'timeout', '--kill-after=30', (string)$seconds,
 				'setpriv', '--reuid=' . $this->uid, '--regid=' . $this->gid, '--clear-groups', '--no-new-privs', '--',
 				// WP-CLI runs the customer's own code outside the FPM pool's limits:
 				// cap memory, CPU time and file size, and forbid core dumps.
-				'prlimit', '--as=' . self::MEMORY_LIMIT, '--cpu=' . $seconds, '--fsize=' . self::FILE_SIZE_LIMIT, '--core=0', '--',
+				'prlimit', ...$limits, '--cpu=' . $seconds, '--fsize=' . self::FILE_SIZE_LIMIT, '--core=0', '--',
 				'env', '-i',
 			],
 			self::ENVIRONMENT,
@@ -349,7 +423,7 @@ class WordpressCli
 	 * has a deadline: if a customer process hangs or floods the output, it is
 	 * killed together with its process group instead of holding up the cron.
 	 */
-	private static function start(string $line, ?string $input, int $seconds): array
+	private static function start(string $line, ?string $input, int $seconds, ?string $unit = null): array
 	{
 		$full = 'for __f in /proc/self/fd/*; do __n=${__f##*/}; '
 			. 'case $__n in 0|1|2|*[!0-9]*|"") ;; *) eval "exec $__n>&-" 2>/dev/null ;; esac; done; '
@@ -414,7 +488,7 @@ class WordpressCli
 		fclose($pipes[2]);
 
 		if ($aborted) {
-			self::kill($process);
+			self::kill($process, $unit);
 		}
 		$code = proc_close($process);
 		// An aborted call (deadline or output flood) always reports 124, like
@@ -427,14 +501,24 @@ class WordpressCli
 	}
 
 	/**
-	 * Kills the process and its children. The bash wrapper execs `timeout`,
-	 * which leads its own process group; the whole group is hit only if the
+	 * Kills the call: its service under systemd, otherwise the process and its
+	 * children. The bash wrapper execs `timeout`, which leads its own process
+	 * group; the whole group is hit only if the
 	 * process really leads it — otherwise a signal to -pid could hit a
-	 * foreign group. Processes that moved into a new session (setsid) are not
-	 * reached; see the class comment.
+	 * foreign group. Under systemd the service is stopped by its name
+	 * (systemctl kill, SIGKILL for every process of the unit), so setsid does
+	 * not help either; RuntimeMaxSec is the backstop if that fails. Without
+	 * systemd, processes that moved into a new session (setsid) are
+	 * not reached; see the class comment.
 	 */
-	private static function kill($process): void
+	private static function kill($process, ?string $unit = null): void
 	{
+		// Under systemd the process is only the systemd-run client (or, in a
+		// pipeline, the outer bash): stop the whole service by name. Bounded by
+		// timeout; if it fails, RuntimeMaxSec ends the unit.
+		if ($unit !== null && preg_match('/^[a-z0-9-]+$/', $unit)) {
+			@shell_exec('timeout 10 systemctl kill --kill-whom=all --signal=KILL ' . escapeshellarg($unit . '.service') . ' >/dev/null 2>&1');
+		}
 		$status = proc_get_status($process);
 		$pid = (int)($status['pid'] ?? 0);
 		if ($pid > 0 && function_exists('posix_getpgid') && function_exists('posix_kill')) {

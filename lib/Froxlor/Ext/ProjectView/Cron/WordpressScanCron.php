@@ -34,6 +34,7 @@ class WordpressScanCron extends FroxlorCron
 		// characters in the cron output.
 		$logger = FroxlorLogger::getInstanceOf();
 		$logger->logAction(FroxlorLogger::CRON_ACTION, LOG_NOTICE, 'Project View: WordPress scan started');
+		$scanStarted = time();
 
 		// Target version first, so the outdated flag matches the same run. If
 		// fetching fails, the scan carries on anyway.
@@ -77,7 +78,7 @@ class WordpressScanCron extends FroxlorCron
 			$logger->logAction(FroxlorLogger::CRON_ACTION, LOG_WARNING, 'Project View: disk usage computation failed: ' . str_replace(["\r", "\n"], ' ', $e->getMessage()));
 		}
 
-		$queued = self::queueChecks();
+		$queued = self::queueChecks($scanStarted);
 
 		$logger->logAction(
 			FroxlorLogger::CRON_ACTION,
@@ -94,7 +95,7 @@ class WordpressScanCron extends FroxlorCron
 		);
 	}
 
-	private static function queueChecks(): int
+	private static function queueChecks(int $scanStarted): int
 	{
 		// Without WP-CLI every check would fail — then rather queue none at all
 		// than a series of error messages every day.
@@ -104,8 +105,10 @@ class WordpressScanCron extends FroxlorCron
 
 		$stmt = Database::prepare("
 			SELECT `id`, `domainid` FROM `ext_projectview_wp_installs` WHERE `checked_at` < :limit
+			  AND `last_seen` >= :seen
 		");
-		Database::pexecute($stmt, ['limit' => time() - self::CHECK_VALID_FOR]);
+		// Not seen by this scan (kept for a while, see WordpressScanner::forgetStale): a check would only fail.
+		Database::pexecute($stmt, ['limit' => time() - self::CHECK_VALID_FOR, 'seen' => $scanStarted]);
 
 		$queued = 0;
 		foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $install) {

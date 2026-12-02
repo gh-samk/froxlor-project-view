@@ -286,7 +286,7 @@ class WebmailLogin
 				if ($code !== 0) {
 					$failure = 'ERROR: doveconf: ' . $output;
 				} else {
-					[$code, $output] = self::command($o['dovecot_reload']);
+					[$code, $output] = MailSni::command($o['dovecot_reload']);
 					$failure = $code === 0 ? null : 'ERROR: dovecot reload: ' . $output;
 				}
 			}
@@ -298,7 +298,14 @@ class WebmailLogin
 			$errors = [];
 			foreach ($before as $file => $content) {
 				try {
-					$content === null ? @unlink($file) : MailSni::write($file, $content, self::mode($file, $o));
+					if ($content === null) {
+						// Missing is fine; a master access that cannot be removed again must be reported.
+						if ((is_file($file) || is_link($file)) && !@unlink($file)) {
+							throw new RuntimeException('Cannot remove ' . $file);
+						}
+					} else {
+						MailSni::write($file, $content, self::mode($file, $o));
+					}
 					$content !== null && $file === $o['users_file'] && self::group($file, $o['dovecot_group']);
 				} catch (\Throwable $e) {
 					$errors[] = self::oneLine($e->getMessage());
@@ -358,21 +365,25 @@ class WebmailLogin
 			try {
 				if (is_file($file) || is_link($file)) {
 					$dovecot = true;
-					unlink($file);
+					MailSni::remove($file);
 				}
 			} catch (\Throwable $e) {
 				$errors[] = self::oneLine($e->getMessage());
 			}
 		}
 		if ($dovecot) {
-			[$code, $output] = self::command($o['dovecot_reload']);
+			[$code, $output] = MailSni::command($o['dovecot_reload']);
 			if ($code !== 0) {
 				// The master user is gone from the files but still in Dovecot's
 				// memory: remember to reload again.
 				@touch($marker);
 				$errors[] = 'dovecot reload: ' . $output;
 			} else {
-				@unlink($marker);
+				try {
+					MailSni::remove($marker);
+				} catch (\Throwable $e) {
+					$errors[] = self::oneLine($e->getMessage());
+				}
 			}
 		}
 
@@ -392,8 +403,10 @@ class WebmailLogin
 			$found = true;
 			foreach (array_diff(scandir($pluginDir) ?: [], ['.', '..']) as $name) {
 				$file = $pluginDir . '/' . $name;
-				if (is_file($file) || is_link($file)) {
-					@unlink($file);
+				try {
+					MailSni::remove($file);
+				} catch (\Throwable $e) {
+					$errors[] = self::oneLine($e->getMessage());
 				}
 			}
 			if (!@rmdir($pluginDir)) {
@@ -414,11 +427,13 @@ class WebmailLogin
 		$mode = fileperms($file) & 0777;
 		$group = filegroup($file);
 		$owner = fileowner($file);
-		MailSni::write($file, $content, $mode);
-		self::group($file, $group);
-		if (!@chown($file, $owner)) {
-			throw new RuntimeException('Cannot change the owner of ' . $file);
-		}
+		// Owner and group are set on the temporary file: Roundcube must never see its configuration owned by root.
+		MailSni::write($file, $content, $mode, static function (string $tmp) use ($group, $owner, $file): void {
+			self::group($tmp, $group);
+			if (!@chown($tmp, $owner)) {
+				throw new RuntimeException('Cannot change the owner of ' . $file);
+			}
+		});
 	}
 
 	/** Root directory of the Roundcube installation: the parent of its public directory. */
@@ -459,15 +474,6 @@ class WebmailLogin
 		if ($group !== null && !@chgrp($file, $group)) {
 			throw new RuntimeException('Cannot change the group of ' . $file);
 		}
-	}
-
-	/** @return array{0:int, 1:string} exit code and output on one line */
-	private static function command(string $command): array
-	{
-		$output = [];
-		exec($command . ' 2>&1', $output, $code);
-
-		return [(int)$code, self::oneLine(implode(' ', $output))];
 	}
 
 	private static function oneLine(string $text): string

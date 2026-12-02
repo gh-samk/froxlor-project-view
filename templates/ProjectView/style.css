@@ -72,6 +72,18 @@
 /* Icon buttons with a minimum size — btn-sm alone is barely 31 px high. */
 .pv-actions .btn { min-width: 2.25rem; min-height: 2.25rem; display: inline-flex; align-items: center; justify-content: center; }
 
+/* Touch screens: at least 44 px targets in the boxes of the project page. */
+@media (pointer: coarse) {
+	.pv-box .btn:not(.btn-link), .pv-box .form-control, .pv-box .form-select, .pv-box .dropdown-item, .pv-box summary, .pv-head .btn { min-height: 2.75rem; }
+	/* Icon-only buttons (and the header buttons) get a 44 px width too. */
+	.pv-box .btn-sm:not(.btn-link), .pv-actions .btn, .pv-head .btn { min-width: 2.75rem; }
+	.pv-box summary { align-content: center; }
+	/* Switch labels: 44 px hit area; the switch is centred next to the label instead of floating at the top. */
+	.pv-box .form-switch { display: flex; align-items: center; gap: .5rem; padding-left: 0; }
+	.pv-box .form-switch .form-check-input { float: none; margin: 0; flex-shrink: 0; }
+	.pv-box .form-switch .form-check-label { min-height: 2.75rem; display: inline-flex; align-items: center; }
+}
+
 /* Log of a WordPress job: readable, but limited in height. */
 .pv-log {
 	max-height: 18rem;

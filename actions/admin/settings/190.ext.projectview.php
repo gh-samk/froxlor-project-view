@@ -129,6 +129,17 @@ return [
 					'default' => false,
 					'save_method' => 'storeSettingField',
 				],
+				'ext_projectview_mail_sni' => [
+					'label' => [
+						'title' => Lang::t('Certificates for mail. subdomains in Postfix and Dovecot'),
+						'description' => Lang::t('Hands the certificates of email domains and of their mail., imap. and smtp. subdomains to Postfix and Dovecot, so mail programs show no certificate warning for those names. A cron job writes a Postfix table and a Dovecot file and checks the configuration before every reload; turning this off removes both again. Installations that already used it stay on.'),
+					],
+					'settinggroup' => 'ext_projectview',
+					'varname' => 'mail_sni',
+					'type' => 'checkbox',
+					'default' => false,
+					'save_method' => 'storeSettingField',
+				],
 				'ext_projectview_mail_package_php_socket' => [
 					'label' => [
 						'title' => Lang::t('PHP-FPM socket for Roundcube'),

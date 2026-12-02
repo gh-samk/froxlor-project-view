@@ -14,26 +14,39 @@ use PDO;
  * subdomains" unticked (Froxlor 2.3.18, Api/Commands/Domains.php).
  *
  * Domains::update writes the main domain's values onto every subdomain, also
- * for parameters that were not passed. Most of that is wanted inheritance and
- * stays as in Froxlor (phpenabled, openbasedir*, mod_fcgid_*, notryfiles, log
- * flags, TLS settings: Froxlor always copies them, there is no switch).
- * Only these are different:
- * - specialsettings, ssl_specialsettings, include_specialsettings: Froxlor
- *   copies them from the main domain, or empties them when
- *   specialsettingsforsubdomains is 0 (default: system.apply_specialsettings_default).
- * - phpsettingid: copied unless phpsettingsforsubdomains is 0; we pass 0, so
- *   KEEP is only a safeguard.
- * Project view actions never mean to change subdomains, so these columns are
- * read before the update and written back afterwards with one UPDATE on
- * exactly those subdomain IDs, plus a vhost rebuild.
+ * for parameters that were not passed: phpsettingid, specialsettings,
+ * ssl_specialsettings, include_specialsettings (depending on the two switches
+ * above) and always phpenabled, openbasedir*, mod_fcgid_*, notryfiles, the log
+ * flags, the TLS settings and deactivated. Project view actions (document
+ * path, redirect, SSL) change none of these on the main domain, so nothing of
+ * it may change on a subdomain either. All these columns are therefore read
+ * before the update and written back afterwards with one UPDATE on exactly
+ * those subdomain IDs, plus a vhost rebuild.
+ *
+ * Deliberately NOT kept, Froxlor's effect stays: customerid, adminid and
+ * parentdomainid (not changeable here anyway), and ssl_redirect/letsencrypt,
+ * which Froxlor resets on all subdomains when the main domain has no SSL IP
+ * any more (a correct consequence: no SSL IP, no redirect, no certificate).
+ *
+ * Two runs on the same main domain are serialized with a MySQL lock, else the
+ * second one would read the first one's half-written state as "before".
  *
  * Limit: a change of these fields on a subdomain by someone else between the
- * read and the write-back (one click, seconds) is reset.
+ * read and the write-back (one click, seconds) is reset. Froxlor's own domain
+ * form does not take the lock, so it is not serialized against this class.
  */
 class DomainUpdate
 {
-	/** Subdomain columns that Domains::update overwrites and that belong to the subdomain. */
-	public const KEEP = ['specialsettings', 'ssl_specialsettings', 'include_specialsettings', 'phpsettingid'];
+	/** Seconds a run waits for the lock of another run on the same main domain. */
+	private const LOCK_TIMEOUT = 30;
+
+	/** Subdomain columns (panel_domains) that Domains::update overwrites and that belong to the subdomain. */
+	public const KEEP = [
+		'specialsettings', 'ssl_specialsettings', 'include_specialsettings', 'phpsettingid',
+		'phpenabled', 'openbasedir', 'openbasedir_path', 'mod_fcgid_starter', 'mod_fcgid_maxrequests',
+		'notryfiles', 'writeaccesslog', 'writeerrorlog', 'override_tls', 'ssl_protocols',
+		'ssl_cipher_list', 'tlsv13_cipher_list', 'ssl_honorcipherorder', 'ssl_sessiontickets', 'deactivated',
+	];
 
 	/**
 	 * Pure: the KEEP fields whose value differs between the rows from before
@@ -57,12 +70,39 @@ class DomainUpdate
 	public static function run(array $userinfo, array $params): void
 	{
 		$id = (int)$params['id'];
-		$before = self::subdomains($id);
-		self::guarded(
-			$id,
-			static fn() => Domains::getLocal($userinfo, array_merge($params, ['phpsettingsforsubdomains' => 0]))->update(),
-			static fn() => self::restore($id, $before)
-		);
+		self::locked('pv_domain_update_' . $id, static function () use ($userinfo, $params, $id): void {
+			$before = self::subdomains($id);
+			self::guarded(
+				$id,
+				static fn() => Domains::getLocal($userinfo, array_merge($params, ['phpsettingsforsubdomains' => 0]))->update(),
+				static fn() => self::restore($id, $before)
+			);
+		});
+	}
+
+	/**
+	 * Runs $fn while holding the MySQL lock $name (connection-bound: it ends with
+	 * the request at the latest). Waiting longer than $wait seconds throws and
+	 * does not run $fn. The lock is released after errors too; a failing
+	 * release is logged and never hides the exception of $fn.
+	 */
+	public static function locked(string $name, callable $fn, int $wait = self::LOCK_TIMEOUT): void
+	{
+		$stmt = Database::prepare("SELECT GET_LOCK(:name, :wait)");
+		Database::pexecute($stmt, ['name' => $name, 'wait' => $wait]);
+		if ((int)$stmt->fetchColumn() !== 1) {
+			throw new \Exception(Lang::t('Another change is still running. Please try again in a moment.'));
+		}
+		try {
+			$fn();
+		} finally {
+			try {
+				$release = Database::prepare("SELECT RELEASE_LOCK(:name)");
+				Database::pexecute($release, ['name' => $name]);
+			} catch (\Throwable $e) {
+				error_log('project view: releasing lock ' . $name . ' failed: ' . $e->getMessage());
+			}
+		}
 	}
 
 	/**

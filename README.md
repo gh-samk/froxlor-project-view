@@ -97,6 +97,11 @@ current or future upstream namespace.
     keeps working.
   * `setpriv` and `prlimit` (util-linux), `timeout` (coreutils), `bash`, `tar`, `gzip` —
     present on Debian and Ubuntu.
+  * Process limits for WP-CLI: `systemd-run` (systemd) must work as root from
+    the cron. Every WP-CLI call then runs in its own transient service
+    (memory 1 GiB, no swap, 128 tasks, no access to `/run/lock`). Without systemd the
+    job log of every job starts with a note and only `prlimit` applies (2 GiB
+    address space, 1024 processes, no protection of `/run/lock`).
   * `mysqldump` or `mariadb-dump` for the database backup. It runs with the
     server's client settings (`/etc/mysql/`), i.e. with the same socket and
     TLS defaults as the `mysql` client.
@@ -154,12 +159,46 @@ again is cheap and makes that irrelevant.
 file the mail delivery user (vmail) cannot read; in 1.3.0 that rejected all
 incoming mail for days without any error message.
 
+An update touches services: the next cron run after `install.sh` may write
+Dovecot files (mail SNI, webmail direct login) and reload Postfix and Dovecot.
+When upgrading from 1.3.x, the first run moves the Dovecot SNI file from
+`98-froxlor-project-view-sni.conf` to `99-zz-froxlor-project-view-sni.conf`
+and reloads Dovecot (after `doveconf -n` as root and as the delivery user).
+Installations that already use the mail SNI keep it on; new installations
+start with it off (setting "Certificates for mail. subdomains in Postfix and
+Dovecot"). `install.sh` applies the migrations first; if one fails, nothing is
+copied. Migrations only add, so the code of the previous version keeps working
+with the new schema. It also removes files of earlier versions that are no
+longer part of the package, but only inside `lib/Froxlor/Ext/ProjectView/` and
+`templates/ProjectView/`.
+
+After the update, test the process isolation once:
+`systemd-run --quiet --wait --pipe --collect -- sh -c 'exit 7'; echo $?` must
+print 7.
+
+Cron problems show up in the panel: a red warning at the top of the project
+list and of the project page when a Project View cron job stopped running
+(minute jobs after 10 minutes, the daily scan after 26 hours) or a step of the
+certificate cron reports an error (also when a cron run died in the middle of a step). If `postmap` is broken, the mail SNI leaves Postfix and Dovecot unchanged and reports an error. Limit: service commands are cut off after
+60 seconds only where coreutils `timeout` exists (every Debian server).
+
 ## Uninstall
 
 ```bash
 ./uninstall.sh /var/www/froxlor           # files gone, assignments kept
 ./uninstall.sh /var/www/froxlor --purge   # additionally drop the extension's tables and settings
+./uninstall.sh /var/www/froxlor --force   # delete the files even if the teardown could not run
 ```
+
+Run it as root. It first turns the cron jobs off and waits up to two minutes
+for a running one; Froxlor rewrites `/etc/cron.d/froxlor` with its next task
+run. It needs root whenever mail SNI or webmail direct login is still set up,
+and stops, with the files kept, if the teardown fails or a cron job still runs
+after two minutes; run it again. It also refuses to delete the files when it
+could not run the teardown at all (`php` missing, `lib/userdata.inc.php`
+unreadable or a symbolic link). Fix the cause, or use `--force`, which deletes
+the files anyway (it still refuses while the default mail SNI or webmail
+master files exist). Unknown options are rejected.
 
 In both cases the cron jobs are unregistered, the autologin plugins are
 removed from the customers' WordPress installations and the mail SNI is taken
@@ -168,7 +207,11 @@ Without `--purge` the assignments are kept — whoever uninstalls only
 temporarily does not lose any work. The WordPress backups below
 `/var/backups/froxlor-project-view/` stay; nobody deletes them automatically.
 The subdomains (and main domains of email-only domains) created by the mail
-package stay too — they belong to the customer.
+package stay too — they belong to the customer. Without `--purge` the settings
+`webmail_login` and `mail_sni` stay in the database set to "off"; after a
+reinstall both features have to be turned on again. If WordPress login plugins
+could not be removed, the uninstall prints a warning at the end; with
+`--purge` it keeps the tables and exits with code 2 instead.
 
 ## Configuration
 
@@ -273,7 +316,21 @@ blank white page with status 200, nor a certificate error (status 0, result
 
 At most one job runs per installation at a time; a double click does not
 create anything twice. The last three backups per installation are kept
-(configurable).
+(configurable). Each backup stream (database, files) is at most 5 GiB, and at
+least 10 % of the disk (and 256 MB) stays free. Not packed: `wp-content/uploads`,
+`cache`, `upgrade` and the folders of backup plugins (`ai1wm-backups`,
+`updraft`, `backups-dup-lite`, `backups-dup-pro`, `wpvividbackups`). A dump or
+archive larger than 5 GiB makes the update job fail before anything is
+changed; such an installation has to be updated by hand.
+
+`wp core update` may run up to 25 minutes. If it fails or is cut off, the job
+log says where the backup is and how to go on (repeat the job, or restore
+`files.tar.gz` and `database.sql.gz`; WordPress ignores a `.maintenance` file
+after 10 minutes). A running job is only declared stuck after about 2.4 hours
+(`WordpressMaintenance::MAX_RUNTIME` plus 10 minutes). An installation the scan
+does not find is deleted after 7 days, not at once; meanwhile the project page
+shows "not found any more since <date>" without action buttons, and its
+backups stay and are removed by hand.
 
 **Restoring** is deliberately manual, because it should be rare and never
 happen without looking at the situation. As the customer:
@@ -295,6 +352,11 @@ for a site address that belongs to the same customer. Every login is written
 to Froxlor's system log.
 
 ### Integrity check
+
+The check of core and plugin files is run by WP-CLI in the installation
+itself, so a compromised site can report nothing. Treat "no modified files" as
+the installation's own statement (the project page says so); only "PHP in
+uploads" is determined by the server independently.
 
 Froxlor itself does not check for malicious code. Project View adds a check
 that knows WordPress, as part of the **Check** job:
@@ -341,6 +403,13 @@ Let's Encrypt for every subdomain whose main domain has it. The HTTPS
 redirect follows the main domain. Beforehand it checks itself whether the DNS
 record (and with a www alias also `www.<subdomain>`) points to this server;
 otherwise it looks again hourly and gives up after seven days. Every
+address of the name (A and AAAA) must belong to this server; a name with an
+AAAA record needs the server's IPv6 address in Froxlor's IP list, otherwise it
+waits for DNS. The status "Let's Encrypt turned on, certificate pending" lasts
+until the certificate exists. If Let's Encrypt is turned off before that (by an
+admin or by Froxlor after a failed validation), the status is "turned off, no
+certificate" and final: the cron does not switch it on again; turn it on by
+hand once DNS is right. Every
 subdomain is switched **only once**: whoever turns Let's Encrypt off
 afterwards keeps it that way. On the first run this also applies to all
 existing subdomains. Can be turned off under Settings › Project View.
@@ -402,7 +471,7 @@ Here the extension departs from "only new files", in exactly three places:
   back immediately, after changes in Froxlor's own form on the next cron run
   (until then, one to five minutes, webmail. is unreachable).
 - Postfix gets `tls_server_sni_maps = hash:/etc/postfix/froxlor-project-view-sni`,
-  Dovecot `conf.d/98-froxlor-project-view-sni.conf` with one `local_name`
+  Dovecot `conf.d/99-zz-froxlor-project-view-sni.conf` (loaded after Froxlor's own `99-froxlor*.conf`; 1.3.x wrote it as `98-…`) with one `local_name`
   block per e-mail domain with its own certificate and per mail./imap./smtp.
   subdomain (Dovecot 2.3 syntax, or 2.4 syntax with
   `ssl_server_cert_file`/`ssl_server_key_file` when Froxlor is configured for

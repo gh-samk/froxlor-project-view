@@ -157,6 +157,31 @@ echo "Target: $TARGET"
 [[ $DRY_RUN -eq 1 ]] && echo "(dry run, nothing is written)"
 echo
 
+if [[ $MIGRATE -eq 1 ]]; then
+	echo "Database (first: the migrations only add, the old code keeps running with the new schema)"
+
+	# Via PHP/PDO instead of a MySQL command line client: PHP is present on every
+	# Froxlor server, a mysql client not necessarily. The connection uses exactly
+	# the options from Froxlor's userdata.inc.php, including TLS; the file is
+	# parsed, not executed (see migrations/connection.php). Its output may contain
+	# values chosen by the panel user and is stripped of control characters.
+	if [[ -L "$TARGET/lib/userdata.inc.php" ]]; then
+		echo "  ERROR: $TARGET/lib/userdata.inc.php is a symbolic link; it is not read." >&2
+		exit 1
+	fi
+	if [[ ! -r "$TARGET/lib/userdata.inc.php" ]]; then
+		echo "  ERROR: $TARGET/lib/userdata.inc.php is not readable." >&2
+		echo "  Run the script as root, or use --skip-migrations." >&2
+		exit 1
+	fi
+
+	MIG_OPTS=()
+	[[ $DRY_RUN -eq 1 ]] && MIG_OPTS+=(--dry-run)
+	php "$HERE/migrations/apply.php" "$TARGET" "${MIG_OPTS[@]+"${MIG_OPTS[@]}"}" </dev/null 2>&1 | sanitize_output
+
+	echo
+fi
+
 # Copied with tar instead of rsync: tar is part of every base system, rsync is
 # often missing on lean servers. The archive is read by the calling user and
 # unpacked as the owner of the Froxlor directory, without taking over owners
@@ -181,6 +206,24 @@ if [[ $DRY_RUN -eq 0 && ( -e "$TARGET/$OLD_NAV" || -L "$TARGET/$OLD_NAV" ) ]]; t
 	echo "  removed old: $OLD_NAV"
 fi
 
+# Files an earlier version installed that this package no longer contains: only
+# inside the two directories that belong entirely to the extension (uninstall.sh
+# deletes them as a whole). check_path above has shown there is no link inside.
+for path in "lib/Froxlor/Ext/ProjectView/" "templates/ProjectView/"; do
+	[[ -d "$TARGET/${path%/}" ]] || continue
+	while IFS= read -r -d '' file; do
+		if [[ ! -e "$HERE/$file" ]]; then
+			if [[ $DRY_RUN -eq 1 ]]; then
+				echo "  would remove old: $file"
+			else
+				as_owner rm -f -- "${TARGET:?}/$file" </dev/null
+				echo "  removed old: $file"
+			fi
+		fi
+	done < <(cd "$TARGET" && find "${path%/}" -type f -print0)
+	[[ $DRY_RUN -eq 0 ]] && as_owner find "$TARGET/${path%/}" -mindepth 1 -type d -empty -delete </dev/null
+done
+
 # Twig caches compiled templates; without clearing, a change would run
 # against the old compiled version. find does not follow symbolic links.
 if [[ $DRY_RUN -eq 0 && -d "$TARGET/cache" && ! -L "$TARGET/cache" ]]; then
@@ -198,28 +241,6 @@ if [[ $MIGRATE -eq 0 ]]; then
 	echo "    php $HERE/migrations/apply.php $TARGET"
 	exit 0
 fi
-
-echo
-echo "Database"
-
-# Via PHP/PDO instead of a MySQL command line client: PHP is present on every
-# Froxlor server, a mysql client not necessarily. The connection uses exactly
-# the options from Froxlor's userdata.inc.php, including TLS; the file is
-# parsed, not executed (see migrations/connection.php). Its output may contain
-# values chosen by the panel user and is stripped of control characters.
-if [[ -L "$TARGET/lib/userdata.inc.php" ]]; then
-	echo "  ERROR: $TARGET/lib/userdata.inc.php is a symbolic link; it is not read." >&2
-	exit 1
-fi
-if [[ ! -r "$TARGET/lib/userdata.inc.php" ]]; then
-	echo "  ERROR: $TARGET/lib/userdata.inc.php is not readable." >&2
-	echo "  Run the script as root, or use --skip-migrations." >&2
-	exit 1
-fi
-
-MIG_OPTS=()
-[[ $DRY_RUN -eq 1 ]] && MIG_OPTS+=(--dry-run)
-php "$HERE/migrations/apply.php" "$TARGET" "${MIG_OPTS[@]+"${MIG_OPTS[@]}"}" </dev/null 2>&1 | sanitize_output
 
 echo
 echo "Done. Project View appears in the admin area under \"Projects\";"

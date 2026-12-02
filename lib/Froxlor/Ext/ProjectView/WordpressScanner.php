@@ -43,6 +43,12 @@ class WordpressScanner
 	/** At most this many installations are recorded per project. */
 	public const MAX_INSTALLS_PER_PROJECT = 20;
 
+	/** An installation the scan no longer finds is kept this long (a migration or sync can hide wp-config.php for a night). */
+	public const FORGET_AFTER = 7 * 86400;
+
+	/** An installation not seen for this long (the scan runs daily) counts as "not found any more". */
+	public const MISSING_AFTER = 129600;
+
 	/** At most this much of version.php is read. */
 	private const VERSION_READ_MAX = 8192;
 
@@ -239,9 +245,17 @@ class WordpressScanner
 	/**
 	 * Searches below $root for wp-config.php.
 	 *
+	 * $real is the physical path $root must have (realpath of the starting
+	 * directory, then built from the names read). A directory is only trusted
+	 * if its realpath still equals it after it was read: a customer who
+	 * swaps a directory for a symbolic link between the check and the read
+	 * makes the scan discard what it read instead of recording a foreign
+	 * directory. A swap back within the same moment cannot be excluded in
+	 * userland; what leaks then is a path and a version number in the panel.
+	 *
 	 * @return array<string,string|null> path => version (null if not readable)
 	 */
-	public static function findInstalls(string $root, int $depth = 0): array
+	public static function findInstalls(string $root, int $depth = 0, ?string $real = null): array
 	{
 		$root = rtrim($root, '/');
 		if ($root === '' || !is_dir($root) || !is_readable($root)) {
@@ -252,14 +266,19 @@ class WordpressScanner
 		if (is_link($root)) {
 			return [];
 		}
+		$real ??= realpath($root);
+		if ($real === false || !self::isPhysical($root, $real)) {
+			return [];
+		}
 
 		$installs = [];
 
 		if (is_file($root . '/wp-config.php')) {
-			$installs[$root] = self::readVersion($root);
+			$version = self::readVersion($root);
+
 			// Do not descend further: subdirectories of an installation are not
 			// installations of their own.
-			return $installs;
+			return self::isPhysical($root, $real) ? [$root => $version] : [];
 		}
 
 		if ($depth >= self::MAX_DEPTH) {
@@ -267,7 +286,7 @@ class WordpressScanner
 		}
 
 		$entries = @scandir($root);
-		if ($entries === false) {
+		if ($entries === false || !self::isPhysical($root, $real)) {
 			return $installs;
 		}
 
@@ -282,10 +301,18 @@ class WordpressScanner
 			if (!is_dir($child)) {
 				continue;
 			}
-			$installs += self::findInstalls($child, $depth + 1);
+			$installs += self::findInstalls($child, $depth + 1, $real . '/' . $entry);
 		}
 
 		return $installs;
+	}
+
+	/** Is the physical path of $path still exactly $real? (PHP's realpath cache is cleared first.) */
+	private static function isPhysical(string $path, string $real): bool
+	{
+		clearstatcache(true);
+
+		return realpath($path) === $real;
 	}
 
 	/**
@@ -367,17 +394,33 @@ class WordpressScanner
 		Database::pexecute($stmt, ['domainid' => $domainid, 'version' => $version, 'seen' => $seenAt, 'pin' => $pin ? 1 : 0, 'id' => (int)$existing['id']]);
 	}
 
+	/** Did the scan stop finding this installation (ext_projectview_wp_installs.last_seen)? */
+	public static function isMissing(int $lastSeen, ?int $now = null): bool
+	{
+		return $lastSeen < ($now ?? time()) - self::MISSING_AFTER;
+	}
+
 	/**
-	 * Removes installations this run did not see anymore.
+	 * Removes installations that were not seen for FORGET_AFTER, together with
+	 * their jobs — those could never run again. Backups stay (root-owned,
+	 * removed by hand). A scan that merely missed an installation once —
+	 * wp-config.php briefly gone, a symbolic link, the per-project limit —
+	 * must not delete autologin key, pin and check data.
 	 */
 	private static function forgetStale(int $runStarted): int
 	{
-		$stmt = Database::prepare("
-			DELETE FROM `ext_projectview_wp_installs` WHERE `last_seen` < :started
+		$limit = ['limit' => $runStarted - self::FORGET_AFTER];
+		$stmt = Database::prepare("SELECT COUNT(*) AS `n` FROM `ext_projectview_wp_installs` WHERE `last_seen` < :limit");
+		$count = (int)(Database::pexecute_first($stmt, $limit)['n'] ?? 0);
+		// One statement: installations and jobs go together or not at all.
+		$delete = Database::prepare("
+			DELETE `i`, `j` FROM `ext_projectview_wp_installs` `i`
+			LEFT JOIN `ext_projectview_wp_jobs` `j` ON `j`.`install_id` = `i`.`id`
+			WHERE `i`.`last_seen` < :limit
 		");
-		Database::pexecute($stmt, ['started' => $runStarted]);
+		Database::pexecute($delete, $limit);
 
-		return $stmt->rowCount();
+		return $count;
 	}
 
 	/**

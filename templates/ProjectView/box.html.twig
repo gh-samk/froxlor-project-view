@@ -40,6 +40,20 @@
 	</div>
 {% endmacro %}
 
+{# Warning about a cron that does not run or fails: nothing the page shows would take effect then. Texts are escaped here. #}
+{% macro cron_warning(problems) %}
+	{% if problems %}
+		<div class="alert alert-danger d-flex align-items-start gap-2" role="status">
+			<i class="fa-solid fa-triangle-exclamation mt-1" aria-hidden="true"></i>
+			<div class="min-w-0 text-break">
+				{% for problem in problems %}
+					<div>{{ problem }}</div>
+				{% endfor %}
+			</div>
+		</div>
+	{% endif %}
+{% endmacro %}
+
 {# Hidden mandatory fields of every form on the project page. #}
 {% macro form_header(csrf, project_id, action) %}
 	<input type="hidden" name="csrf_token" value="{{ csrf }}">
@@ -128,14 +142,14 @@
 	therefore escaped; "-", "_" and "@" deliberately not, because a needless
 	escape is itself a syntax error in the browsers' Unicode mode.
 #}
-{% macro delete_zone(csrf, project_id, action, field_name, rid, confirmation, title, note, files_label) %}
+{% macro delete_zone(csrf, project_id, action, field_name, rid, confirmation, title, note, files_label, button_text = null) %}
 	{% set fid = 'del-' ~ action ~ '-' ~ rid %}
 	{% set pattern = confirmation|replace({'\\': '\\\\', '.': '\\.', '+': '\\+', '*': '\\*', '?': '\\?', '(': '\\(', ')': '\\)', '[': '\\[', ']': '\\]', '{': '\\{', '}': '\\}', '|': '\\|', '^': '\\^', '$': '\\$', '/': '\\/'}) %}
 	<div class="pv-danger">
 		<div class="fw-semibold text-danger-emphasis small mb-1">
 			<i class="fa-solid fa-triangle-exclamation me-1" aria-hidden="true"></i>{{ title }}
 		</div>
-		<p class="small text-body-secondary mb-2">{{ note }}</p>
+		<p class="small text-body-secondary mb-2" id="{{ fid }}-note">{{ note }}</p>
 		<form method="post" class="pv-form">
 			{{ _self.form_header(csrf, project_id, action) }}
 			<input type="hidden" name="{{ field_name }}" value="{{ rid }}">
@@ -150,9 +164,9 @@
 			</label>
 			<div class="d-flex gap-2 flex-wrap">
 				<input type="text" class="form-control form-control-sm flex-grow-1 w-auto" id="{{ fid }}" name="confirmation"
-				       autocomplete="off" spellcheck="false" required placeholder=" "
+				       autocomplete="off" spellcheck="false" required placeholder=" " aria-describedby="{{ fid }}-note"
 				       pattern="{{ pattern }}" title="{{ pv_t('Please type exactly %s', confirmation) }}">
-				<button type="submit" class="btn btn-sm btn-danger text-nowrap">{{ pv_t('Delete permanently') }}</button>
+				<button type="submit" class="btn btn-sm btn-danger text-nowrap">{{ button_text ?: pv_t('Delete permanently') }}</button>
 			</div>
 		</form>
 	</div>

@@ -151,17 +151,21 @@ add_action('init', static function () {
 		$abort();
 	}
 
-	// Every link exactly once. add_option fails if the name already exists —
-	// that is atomic (unique key option_name), unlike get_transient/
-	// set_transient, where two parallel requests could both get through.
+	// Every link exactly once. INSERT IGNORE on the unique key option_name is
+	// atomic: of two parallel requests exactly one inserts a row. (add_option
+	// is not — it reads first and then does INSERT ... ON DUPLICATE KEY UPDATE.)
 	// autoload 'no', so the markers are not loaded on every page view.
+	global $wpdb;
 	$marker = '__PARAMETER___' . md5((string)$data['n']);
-	if (!add_option($marker, time(), '', 'no')) {
+	if ($wpdb->query($wpdb->prepare(
+		"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+		$marker,
+		(string)time()
+	)) !== 1) {
 		$abort();
 	}
 	// Clean up old markers (older than one hour) along the way, so the
 	// options table does not grow forever.
-	global $wpdb;
 	$wpdb->query($wpdb->prepare(
 		"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s AND CAST(option_value AS UNSIGNED) < %d",
 		$wpdb->esc_like('__PARAMETER___') . '%',

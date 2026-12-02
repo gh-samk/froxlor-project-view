@@ -17,6 +17,14 @@ use PDO;
  * domain's certificate (Cron/Http/DomainSSL.php). That never matches the
  * subdomain's name — browsers and strict clients reject it.
  *
+ * Switching on is not the same as having a certificate: Froxlor issues it
+ * later, in its own cron job, and validation can still fail (an AAAA record
+ * elsewhere, a port blocked). So a switched-on subdomain is "pending" until a
+ * certificate exists in domain_ssl_settings; only then it is "done". If
+ * Let's Encrypt is turned off before that — by Froxlor after a failed
+ * validation or by an admin, which cannot be told apart — it is "disabled" and
+ * stays off: nobody switches it on again behind an admin's back.
+ *
  * Every subdomain is switched exactly once; the tracking table
  * ext_projectview_ssl_subdomains records which ones have been handled. Whoever
  * deliberately turns Let's Encrypt off afterwards keeps it that way. Froxlor
@@ -31,10 +39,15 @@ class SubdomainSsl
 	/** After this the cron gives up and reports it in Project View. */
 	public const DNS_GIVE_UP = 7 * 86400;
 
+	/** After this a switched-on subdomain without certificate gets a note. */
+	public const PENDING_NOTE_AFTER = 86400;
+
 	public const STATUS = [
+		'pending' => 'Let\'s Encrypt turned on, certificate pending',
 		'done' => 'Let\'s Encrypt turned on automatically',
 		'waiting_dns' => 'Certificate waiting for DNS',
 		'given_up' => 'No certificate, gave up',
+		'disabled' => 'Let\'s Encrypt turned off, no certificate',
 		'failed' => 'Certificate: error while turning on',
 	];
 
@@ -42,9 +55,11 @@ class SubdomainSsl
 	public static function statusLabels(): array
 	{
 		return [
+			'pending' => Lang::t('Let\'s Encrypt turned on, certificate pending'),
 			'done' => Lang::t('Let\'s Encrypt turned on automatically'),
 			'waiting_dns' => Lang::t('Certificate waiting for DNS'),
 			'given_up' => Lang::t('No certificate, gave up'),
+			'disabled' => Lang::t('Let\'s Encrypt turned off, no certificate'),
 			'failed' => Lang::t('Certificate: error while turning on'),
 		];
 	}
@@ -122,6 +137,8 @@ class SubdomainSsl
 		$now ??= time();
 		$counts = ['enabled' => 0, 'waiting' => 0, 'given_up' => 0, 'failed' => 0];
 
+		self::settlePending($now);
+
 		foreach (self::candidates() as $sub) {
 			$entry = $sub['status'] === null ? null : $sub;
 			// With a www alias, www.<subdomain> is in the certificate as well.
@@ -142,7 +159,7 @@ class SubdomainSsl
 							// subdomain already has is kept.
 							'ssl_redirect' => ((int)$sub['parent_ssl_redirect'] > 0 || (int)$sub['ssl_redirect'] > 0) ? 1 : 0,
 						])->update();
-						self::record((int)$sub['id'], 'done', '', $now, $entry);
+						self::record((int)$sub['id'], 'pending', '', $now, $entry);
 						$counts['enabled']++;
 					} catch (\Throwable $e) {
 						self::record((int)$sub['id'], 'failed', $e->getMessage(), $now, $entry);
@@ -167,8 +184,51 @@ class SubdomainSsl
 	}
 
 	/**
-	 * Does the name resolve to an IP of this server? The same check Froxlor
-	 * performs before issuing (AcmeSh::validateDns), but independent of
+	 * What a pending subdomain turns into, or null to leave it as it is.
+	 *
+	 * A certificate counts whatever its origin: one uploaded by hand into
+	 * domain_ssl_settings also makes the subdomain "done".
+	 *
+	 * @param array $row first_attempt_at, last_attempt_at (= switched on), message, letsencrypt (current setting), has_cert
+	 * @return array{0:string, 1:string}|null status and message
+	 */
+	public static function settle(array $row, int $now): ?array
+	{
+		if ((int)$row['has_cert'] > 0) {
+			return ['done', ''];
+		}
+		if ((int)$row['letsencrypt'] === 0) {
+			return ['disabled', Lang::t('Let\'s Encrypt was turned off before a certificate was issued (by an admin, or by Froxlor after a failed validation). It stays off. Check DNS (A and AAAA) and the Let\'s Encrypt log, then turn it on again by hand.')];
+		}
+		if ($row['message'] === '' && $now - (int)$row['last_attempt_at'] >= self::PENDING_NOTE_AFTER) {
+			return ['pending', Lang::t('Still no certificate after one day. Check DNS (A and AAAA) and the Let\'s Encrypt log.')];
+		}
+
+		return null;
+	}
+
+	/** Resolves the subdomains switched on earlier: certificate there, or Froxlor gave up. */
+	private static function settlePending(int $now): void
+	{
+		$stmt = Database::query("
+			SELECT `t`.`domainid`, `t`.`first_attempt_at`, `t`.`last_attempt_at`, `t`.`message`, `d`.`letsencrypt`,
+			       (SELECT COUNT(*) FROM `" . TABLE_PANEL_DOMAIN_SSL_SETTINGS . "` `z`
+			        WHERE `z`.`domainid` = `t`.`domainid` AND `z`.`ssl_cert_file` <> '') AS `has_cert`
+			FROM `ext_projectview_ssl_subdomains` `t`
+			JOIN `" . TABLE_PANEL_DOMAINS . "` `d` ON `d`.`id` = `t`.`domainid`
+			WHERE `t`.`status` = 'pending'
+		");
+		foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+			$next = self::settle($row, $now);
+			if ($next !== null) {
+				self::record((int)$row['domainid'], $next[0], $next[1], $now, $row);
+			}
+		}
+	}
+
+	/**
+	 * Does the name resolve to this server and nowhere else? Same idea as
+	 * Froxlor's check before issuing (AcmeSh::validateDns), but independent of
 	 * system.le_domain_dnscheck: without matching DNS, Let's Encrypt's HTTP
 	 * challenge fails either way.
 	 */
@@ -180,7 +240,28 @@ class SubdomainSsl
 			return false;
 		}
 
-		return count(array_intersect(Domain::getIpsOfDomain($domainid), $ips)) > 0;
+		return self::allPointHere($ips, Domain::getIpsOfDomain($domainid));
+	}
+
+	/**
+	 * Every resolved address (A and AAAA) must be one of this server's: Let's
+	 * Encrypt validates over IPv6 when an AAAA record exists, so one matching
+	 * A record next to a foreign AAAA means a failed issuance. Consequence: a
+	 * name with an AAAA record while the server has no IPv6 address in Froxlor's
+	 * IP list (panel_ipsandports) waits as "Certificate waiting for DNS" — add
+	 * the IPv6 address to Froxlor or remove the AAAA record.
+	 *
+	 * @param string[] $resolved
+	 * @param string[] $own
+	 */
+	public static function allPointHere(array $resolved, array $own): bool
+	{
+		// inet_pton: "2001:db8::1" and "2001:0db8:0:0:0:0:0:1" are the same address.
+		$normalize = static fn($ip) => ($packed = @inet_pton((string)$ip)) === false ? (string)$ip : bin2hex($packed);
+		$own = array_map($normalize, $own);
+		$resolved = array_map($normalize, $resolved);
+
+		return $resolved !== [] && array_diff($resolved, $own) === [];
 	}
 
 	/** Status per subdomain ID, for Project View. */

@@ -18,7 +18,7 @@
 
 {% block actions %}
 {# v-pre: Froxlor mounts Vue on <body id="app"> and thereby evaluates the whole page as a template. Without v-pre, text like {{ ... }} from customer descriptions would run as code in the admin's browser. #}
-<div v-pre>
+<div v-pre class="pv-head">
 	<a class="btn {% if unassigned_count > 0 %}btn-warning{% else %}btn-outline-secondary{% endif %}"
 	   href="{{ linker({'section': 'projects', 'page': 'unassigned'}) }}">
 		<i class="fa-solid fa-link-slash"></i>
@@ -35,6 +35,9 @@
 <div v-pre>
 	{% include "ProjectView/style.html.twig" %}
 	{% import "Froxlor/table/table.html.twig" as table %}
+	{% import "ProjectView/box.html.twig" as k %}
+
+	{{ k.cron_warning(cron_problems|default([])) }}
 
 	{{ table.table(listing) }}
 </div>

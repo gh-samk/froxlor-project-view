@@ -42,8 +42,13 @@ class WordpressJobs
 		];
 	}
 
-	/** After this many seconds a running job counts as stuck. */
-	private const STALE_AFTER = 1800;
+	/**
+	 * After this many seconds a running job counts as stuck: the longest a job
+	 * can legitimately take plus ten minutes. Shorter, and a slow update would
+	 * be marked failed while it still runs and a second job would start on the
+	 * same installation.
+	 */
+	private const STALE_AFTER = WordpressMaintenance::MAX_RUNTIME + 600;
 
 	/** This many jobs per installation are kept in the history. */
 	private const HISTORY = 20;
@@ -191,7 +196,7 @@ class WordpressJobs
 	}
 
 	/**
-	 * Jobs that have been "running" for more than 30 minutes died with their
+	 * Jobs that have been "running" for longer than STALE_AFTER died with their
 	 * process. Without this cleanup they would block their installation
 	 * forever.
 	 */
@@ -203,7 +208,7 @@ class WordpressJobs
 			    `log` = CONCAT(COALESCE(`log`, ''), :note)
 			WHERE `status` = 'running' AND `started_at` < :limit
 		");
-		Database::pexecute($stmt, ['z' => time(), 'limit' => time() - self::STALE_AFTER, 'note' => "\n" . Lang::t('Aborted: ran for more than 30 minutes.')]);
+		Database::pexecute($stmt, ['z' => time(), 'limit' => time() - self::STALE_AFTER, 'note' => "\n" . Lang::t('Aborted: ran for more than %d minutes.', intdiv(self::STALE_AFTER, 60))]);
 
 		return $stmt->rowCount();
 	}

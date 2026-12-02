@@ -329,16 +329,18 @@ class ProjectRepository
 	}
 
 	/**
-	 * Subdomains of the project, including SSL state and target.
+	 * Subdomains of the project, including SSL state and target. Only those of
+	 * the project's own customer, whatever parentdomainid says.
 	 */
 	public static function getSubdomains(int $domainid): array
 	{
 		$stmt = Database::prepare("
 			SELECT `s`.`id`, `s`.`domain`, `s`.`domain_ace`, `s`.`documentroot`,
 			       `s`.`letsencrypt`, `s`.`ssl_redirect`, `s`.`ssl_enabled`, `s`.`deactivated`,
-			       `s`.`iswildcarddomain`, `s`.`wwwserveralias`,
+			       `s`.`iswildcarddomain`, `s`.`wwwserveralias`, `s`.`aliasdomain`,
 			       `c`.`documentroot` AS `customer_docroot`
 			FROM `" . TABLE_PANEL_DOMAINS . "` `s`
+			INNER JOIN `" . TABLE_PANEL_DOMAINS . "` `p` ON `p`.`id` = `s`.`parentdomainid` AND `p`.`customerid` = `s`.`customerid`
 			LEFT JOIN `" . TABLE_PANEL_CUSTOMERS . "` `c` ON `c`.`customerid` = `s`.`customerid`
 			WHERE `s`.`parentdomainid` = :id
 			ORDER BY `s`.`domain_ace` ASC
@@ -349,6 +351,11 @@ class ProjectRepository
 		foreach ($rows as &$row) {
 			$row['is_redirect'] = self::isUrl((string)$row['documentroot']);
 			$row['relative_path'] = self::relativePath((string)$row['documentroot'], (string)$row['customer_docroot']);
+			// relativePath() leaves such a path absolute. Saving it through Froxlor's
+			// SubDomains::update would append it to the customer directory.
+			$row['outside_customer'] = !$row['is_redirect'] && (string)$row['customer_docroot'] !== ''
+				&& rtrim((string)$row['documentroot'], '/') !== rtrim((string)$row['customer_docroot'], '/')
+				&& rtrim($row['relative_path'], '/') === rtrim((string)$row['documentroot'], '/');
 		}
 		unset($row);
 
@@ -357,12 +364,14 @@ class ProjectRepository
 
 	/**
 	 * Email addresses of the project. Froxlor provides this assignment
-	 * itself: mail_virtual carries a domainid.
+	 * itself: mail_virtual carries a domainid. Only addresses of the project's
+	 * own customer count.
 	 *
-	 * Forwarders keep their position in the destination list: Froxlor deletes
-	 * a forwarder by exactly this position (EmailForwarders::delete,
-	 * forwarderid). The address itself — the mailbox — is in the list too and
-	 * is only filtered out for display, not renumbered.
+	 * Forwarders keep their position in the destination list (Froxlor deletes
+	 * by that position, EmailForwarders::delete). The address itself — the
+	 * mailbox — is in the list too and is only filtered out for display, not
+	 * renumbered. The project page deletes by target address and looks the
+	 * position up again right before the call.
 	 */
 	public static function getEmails(int $domainid): array
 	{
@@ -372,6 +381,7 @@ class ProjectRepository
 			       `v`.`rewrite_subject`, `v`.`bypass_spam`, `v`.`policy_greylist`,
 			       `u`.`quota`, `u`.`postfix`, `u`.`imap`, `u`.`mboxsize`
 			FROM `" . TABLE_MAIL_VIRTUAL . "` `v`
+			INNER JOIN `" . TABLE_PANEL_DOMAINS . "` `d` ON `d`.`id` = `v`.`domainid` AND `d`.`customerid` = `v`.`customerid`
 			LEFT JOIN `" . TABLE_MAIL_USERS . "` `u` ON `u`.`id` = `v`.`popaccountid`
 			WHERE `v`.`domainid` = :id
 			ORDER BY `v`.`email_full` ASC
@@ -487,6 +497,8 @@ class ProjectRepository
 		$rows = $stmt->fetchAll(\PDO::FETCH_ASSOC);
 		foreach ($rows as &$row) {
 			$row['latest'] = $latest;
+			// Not seen by the last scans: jobs would only fail ("no wp-config.php").
+			$row['missing'] = WordpressScanner::isMissing((int)$row['last_seen']);
 			// The site address comes from the customer's database: only a
 			// strictly validated, rebuilt URL reaches the "Open wp-admin" link.
 			$row['siteurl'] = WordpressLogin::normalizeSiteUrl($row['siteurl']);
@@ -631,17 +643,25 @@ class ProjectRepository
 		};
 
 		$queries = [
-			'subdomains' => "SELECT `parentdomainid` AS `k`, COUNT(*) AS `n`
-			                 FROM `" . TABLE_PANEL_DOMAINS . "`
-			                 WHERE `parentdomainid` > 0 GROUP BY `parentdomainid`",
-			'emails' => "SELECT `domainid` AS `k`, COUNT(*) AS `n`
-			             FROM `" . TABLE_MAIL_VIRTUAL . "` GROUP BY `domainid`",
-			'databases' => "SELECT `domainid` AS `k`, COUNT(*) AS `n`
-			                FROM `ext_projectview_resources`
-			                WHERE `resource_type` = 'database' GROUP BY `domainid`",
-			'ftps' => "SELECT `domainid` AS `k`, COUNT(*) AS `n`
-			           FROM `ext_projectview_resources`
-			           WHERE `resource_type` = 'ftp' GROUP BY `domainid`",
+			// Same customer binding as getSubdomains(), getEmails(), getDatabases(), getFtps().
+			'subdomains' => "SELECT `s`.`parentdomainid` AS `k`, COUNT(*) AS `n`
+			                 FROM `" . TABLE_PANEL_DOMAINS . "` `s`
+			                 INNER JOIN `" . TABLE_PANEL_DOMAINS . "` `p` ON `p`.`id` = `s`.`parentdomainid` AND `p`.`customerid` = `s`.`customerid`
+			                 GROUP BY `s`.`parentdomainid`",
+			'emails' => "SELECT `v`.`domainid` AS `k`, COUNT(*) AS `n`
+			             FROM `" . TABLE_MAIL_VIRTUAL . "` `v`
+			             INNER JOIN `" . TABLE_PANEL_DOMAINS . "` `d` ON `d`.`id` = `v`.`domainid` AND `d`.`customerid` = `v`.`customerid`
+			             GROUP BY `v`.`domainid`",
+			'databases' => "SELECT `m`.`domainid` AS `k`, COUNT(*) AS `n`
+			                FROM `ext_projectview_resources` `m`
+			                INNER JOIN `" . TABLE_PANEL_DOMAINS . "` `d` ON `d`.`id` = `m`.`domainid`
+			                INNER JOIN `" . TABLE_PANEL_DATABASES . "` `r` ON `r`.`id` = `m`.`resource_id` AND `r`.`customerid` = `d`.`customerid`
+			                WHERE `m`.`resource_type` = 'database' GROUP BY `m`.`domainid`",
+			'ftps' => "SELECT `m`.`domainid` AS `k`, COUNT(*) AS `n`
+			           FROM `ext_projectview_resources` `m`
+			           INNER JOIN `" . TABLE_PANEL_DOMAINS . "` `d` ON `d`.`id` = `m`.`domainid`
+			           INNER JOIN `" . TABLE_FTP_USERS . "` `r` ON `r`.`id` = `m`.`resource_id` AND `r`.`customerid` = `d`.`customerid`
+			           WHERE `m`.`resource_type` = 'ftp' GROUP BY `m`.`domainid`",
 		];
 
 		foreach ($queries as $key => $sql) {

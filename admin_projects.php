@@ -121,8 +121,13 @@ function pv_command(callable $fn, array $redirect, ?string $flash = null): void
 
 	try {
 		$fn();
-	} catch (Exception $e) {
+	} catch (\Exception $e) {
 		pv_error($e->getMessage());
+	} catch (\Throwable $e) {
+		// TypeError and the like come from manipulated input or a bug, not from
+		// Froxlor's validation: details go to the log only.
+		error_log('Project View: ' . get_class($e) . ' in command: ' . $e->getMessage() . ' at ' . $e->getFile() . ':' . $e->getLine());
+		pv_error(Lang::t('The action failed unexpectedly. Details are in the PHP error log.'));
 	}
 	if ($flash !== null) {
 		pv_flash($flash);
@@ -192,6 +197,28 @@ function pv_backup(array $project): ?array
 		];
 	} catch (\Throwable $e) {
 		return null;
+	}
+}
+
+/**
+ * Warnings of the cron health check for the top of the pages. The class
+ * comes from another part of the extension; a failure there must never break
+ * the page.
+ *
+ * @return string[] already translated, not HTML-escaped
+ */
+function pv_cron_problems(): array
+{
+	// The texts name hosts of all customers: only for admins who may see the
+	// whole server, not for resellers.
+	if ((int)($GLOBALS['userinfo']['change_serversettings'] ?? 0) !== 1
+		|| !class_exists(\Froxlor\Ext\ProjectView\CronHealth::class)) {
+		return [];
+	}
+	try {
+		return array_values(array_map('strval', \Froxlor\Ext\ProjectView\CronHealth::problems()));
+	} catch (\Throwable $e) {
+		return [];
 	}
 }
 
@@ -307,6 +334,7 @@ if ($page == 'overview' || $page == 'projects') {
 			'project_list'
 		),
 		'unassigned_count' => ResourceMapper::countUnassigned(),
+		'cron_problems' => pv_cron_problems(),
 	]);
 
 /*
@@ -528,7 +556,16 @@ if ($page == 'overview' || $page == 'projects') {
 				break;
 
 			case 'ssl_toggle':
-				$wanted = empty($project['letsencrypt']) ? 1 : 0;
+				// The target comes from the form, not from the current state: a
+				// double click or an old tab must not flip it back. Turning off
+				// deletes the certificate and needs the typed confirmation.
+				$wanted = pv_switch('wanted');
+				if ($wanted === (empty($project['letsencrypt']) ? 0 : 1)) {
+					pv_command(static function () {}, $backToProject, Lang::t('Nothing changed.'));
+				}
+				if ($wanted === 0) {
+					pv_confirmed($domainName);
+				}
 				pv_command(function () use ($userinfo, $id, $wanted) {
 					// Pass only letsencrypt: Domains::update keeps the main domain's
 					// own values for parameters not passed. It does overwrite the
@@ -561,6 +598,12 @@ if ($page == 'overview' || $page == 'projects') {
 				if (!$ssl['sslenabled']) {
 					$ssl['letsencrypt'] = $ssl['ssl_redirect'] = $ssl['http2'] = 0;
 				}
+				// Turning Let's Encrypt off (also by turning SSL off) deletes the
+				// certificate: same typed confirmation as the toggle, so an old tab
+				// cannot do it silently. Nothing is changed without it.
+				if (!empty($project['letsencrypt']) && !$ssl['letsencrypt']) {
+					pv_confirmed($domainName);
+				}
 				pv_command(function () use ($userinfo, $id, $ssl) {
 					DomainUpdate::run($userinfo, array_merge(['id' => $id], $ssl));
 					MailPackage::maintainForDomain($id);
@@ -571,6 +614,21 @@ if ($page == 'overview' || $page == 'projects') {
 			/* ------------------------------------------------ Subdomains */
 
 			case 'subdomain_add':
+				// Froxlor always reads the path relative to the customer directory
+				// (SubDomains::validateDomainDocumentRoot: "/shop" becomes
+				// <customer directory>/shop). Someone who types a full system path
+				// such as /var/www/x would silently get it inside the customer
+				// directory, so that is refused. This protects against a slip, it is
+				// not a security boundary (Froxlor keeps every path inside the
+				// customer directory anyway). A relative folder named like the first
+				// folder of the customer directory ("var") is refused as well.
+				$newPath = trim((string)Request::post('path', ''));
+				$customerRoot = (string)$project['customer_docroot'];
+				if ($newPath !== '' && $newPath[0] === '/' && $customerRoot !== ''
+					&& !str_starts_with(rtrim($newPath, '/') . '/', rtrim($customerRoot, '/') . '/')
+					&& explode('/', ltrim($newPath, '/'))[0] === explode('/', ltrim($customerRoot, '/'))[0]) {
+					pv_error(Lang::t('The directory is outside the customer directory. Please give it relative to the customer directory, for example /shop.'));
+				}
 				pv_command(function () use ($userinfo, $customerid, $domainName) {
 					SubDomains::getLocal($userinfo, [
 						'customerid' => $customerid,
@@ -583,10 +641,18 @@ if ($page == 'overview' || $page == 'projects') {
 
 			case 'subdomain_update':
 				$sub = pv_find(ProjectRepository::getSubdomains($id), (int)Request::post('subid'), Lang::t('This subdomain'));
+				// SubDomains::update appends every path to the customer directory,
+				// also the stored one when none is passed, so a path outside of it
+				// would silently move. Not savable here, nor in Froxlor's form.
+				if ($sub['outside_customer']) {
+					pv_error(Lang::t('The document path of %s is outside the customer directory. Saving would move it into the customer directory, so it cannot be changed here.', $sub['domain']));
+				}
 				$target = trim((string)Request::post('target'));
 				$params = [
 					'customerid' => $customerid,
 					'id' => (int)$sub['id'],
+					// Not passed, Froxlor would drop an existing alias assignment.
+					'alias' => (int)$sub['aliasdomain'],
 					'letsencrypt' => pv_switch('letsencrypt'),
 					'ssl_redirect' => pv_switch('ssl_redirect'),
 				];
@@ -634,11 +700,21 @@ if ($page == 'overview' || $page == 'projects') {
 					$password = (string)Request::post('email_password', '');
 					$newId = json_decode($result, true)['data']['id'] ?? null;
 					if ($password !== '' && $newId) {
-						EmailAccounts::getLocal($userinfo, [
-							'customerid' => $customerid,
-							'id' => (int)$newId,
-							'email_password' => $password,
-						])->add();
+						try {
+							EmailAccounts::getLocal($userinfo, [
+								'customerid' => $customerid,
+								'id' => (int)$newId,
+								'email_password' => $password,
+							])->add();
+						} catch (\Throwable $e) {
+							// Froxlor's own messages are meant for the user; a TypeError and the
+							// like (paths, internals) only goes to the log.
+							if ($e instanceof \Exception) {
+								throw new \Exception(Lang::t('The address was created, the mailbox was not.') . ' ' . $e->getMessage(), (int)$e->getCode(), $e);
+							}
+							error_log('Project View: mailbox after address failed: ' . get_class($e) . ': ' . $e->getMessage() . ' at ' . $e->getFile() . ':' . $e->getLine());
+							throw new \Exception(Lang::t('The address was created, the mailbox was not.') . ' ' . Lang::t('The action failed unexpectedly. Details are in the PHP error log.'));
+						}
 					}
 				}, $backToProject, Lang::t('Email address created.'));
 				break;
@@ -711,13 +787,29 @@ if ($page == 'overview' || $page == 'projects') {
 
 			case 'email_forward_delete':
 				$mail = pv_find(ProjectRepository::getEmails($id), (int)Request::post('emailid'), Lang::t('This address'));
-				pv_command(function () use ($userinfo, $customerid, $mail) {
-					EmailForwarders::getLocal($userinfo, [
-						'customerid' => $customerid,
-						'id' => (int)$mail['id'],
-						'forwarderid' => (int)Request::post('forwarderid'),
-					])->delete();
-				}, $backToProject, Lang::t('Forwarder removed.'));
+				$forwarder = trim((string)Request::post('forwarder'));
+				$mailId = (int)$mail['id'];
+				pv_command(function () use ($userinfo, $customerid, $id, $mailId, $forwarder) {
+					// Froxlor deletes by position in the destination list, which shifts
+					// with every deletion. Two simultaneous requests would read the same
+					// list and the second would remove the address that moved up: so
+					// serialize per address, read the list fresh inside the lock and
+					// look the position up from the target address right before the call.
+					DomainUpdate::locked('pv_mail_fwd_' . $mailId, function () use ($userinfo, $customerid, $id, $mailId, $forwarder) {
+						$fresh = pv_find(ProjectRepository::getEmails($id), $mailId, Lang::t('This address'));
+						$position = array_search($forwarder, explode(' ', (string)$fresh['destination']), true);
+						if ($forwarder === '' || $position === false || $forwarder === $fresh['email_full'] || $forwarder === $fresh['email']) {
+							pv_flash(Lang::t('This forwarder no longer exists. Nothing was deleted.'), 'warning');
+							return;
+						}
+						EmailForwarders::getLocal($userinfo, [
+							'customerid' => $customerid,
+							'id' => $mailId,
+							'forwarderid' => $position,
+						])->delete();
+						pv_flash(Lang::t('Forwarder removed.'));
+					}, 10);
+				}, $backToProject);
 				break;
 
 			case 'email_sender_add':
@@ -1010,6 +1102,7 @@ if ($page == 'overview' || $page == 'projects') {
 		'storage' => pv_storage($id),
 		'backup' => pv_backup($project),
 		'flash' => is_array($flash) ? $flash : null,
+		'cron_problems' => pv_cron_problems(),
 		'opt' => [
 			'use_ssl' => (int)Settings::Get('system.use_ssl') === 1,
 			'may_absolute' => (int)($userinfo['change_serversettings'] ?? 0) === 1,

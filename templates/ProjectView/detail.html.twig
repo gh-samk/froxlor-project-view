@@ -24,7 +24,7 @@
 {% block actions %}
 {# v-pre: Froxlor mounts Vue on <body id="app"> and thereby evaluates the whole page as a template. Without v-pre, text like {{ ... }} from customer descriptions would run as code in the admin's browser. #}
 <div v-pre>
-	<div class="d-flex flex-wrap gap-2 justify-content-end">
+	<div class="d-flex flex-wrap gap-2 justify-content-end pv-head">
 		<a class="btn btn-outline-secondary" href="{{ project.ssl_enabled ? 'https' : 'http' }}://{{ project_name }}" target="_blank" rel="noopener">
 			<i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i><span class="d-none d-lg-inline ms-1">Website</span>
 		</a>
@@ -51,6 +51,8 @@
 {# v-pre: Froxlor mounts Vue on <body id="app"> and thereby evaluates the whole page as a template. Without v-pre, text like {{ ... }} from customer descriptions would run as code in the admin's browser. #}
 <div v-pre>
 	{% include "ProjectView/style.html.twig" %}
+
+	{{ k.cron_warning(cron_problems|default([])) }}
 
 	{% if flash %}
 		<div class="alert alert-{{ flash.type == 'success' ? 'success' : 'warning' }} alert-dismissible fade show d-flex align-items-center gap-2" role="status">
@@ -182,13 +184,23 @@
 							{% if opt.use_ssl %}
 								<div class="d-flex gap-2 flex-wrap">
 									{% if not project.iswildcarddomain %}
+									{% if project.letsencrypt %}
+										{# Turning off deletes the certificate: only after typing the name. #}
+										<button class="btn btn-sm btn-outline-secondary text-nowrap" type="button"
+										        data-bs-toggle="collapse" data-bs-target="#ssl-off" aria-expanded="false" aria-controls="ssl-off">
+											<i class="fa-solid fa-lock-open" aria-hidden="true"></i>
+											<span class="ms-1">{{ pv_t('Let\'s Encrypt off') }}</span>
+										</button>
+									{% else %}
 									<form method="post" class="pv-form">
 										{{ k.form_header(csrf_token, project.id, 'ssl_toggle') }}
-										<button type="submit" class="btn btn-sm {{ project.letsencrypt ? 'btn-outline-secondary' : 'btn-outline-success' }} text-nowrap">
-											<i class="fa-solid {{ project.letsencrypt ? 'fa-lock-open' : 'fa-lock' }}" aria-hidden="true"></i>
-											<span class="ms-1">{{ project.letsencrypt ? pv_t('Let\'s Encrypt off') : pv_t('Let\'s Encrypt on') }}</span>
+										<input type="hidden" name="wanted" value="1">
+										<button type="submit" class="btn btn-sm btn-outline-success text-nowrap">
+											<i class="fa-solid fa-lock" aria-hidden="true"></i>
+											<span class="ms-1">{{ pv_t('Let\'s Encrypt on') }}</span>
 										</button>
 									</form>
+									{% endif %}
 									{% endif %}
 									<button class="btn btn-sm btn-outline-secondary text-nowrap" type="button"
 									        data-bs-toggle="collapse" data-bs-target="#ssl-edit" aria-expanded="false" aria-controls="ssl-edit">
@@ -197,6 +209,14 @@
 								</div>
 							{% endif %}
 						</div>
+						{% if opt.use_ssl and project.letsencrypt and not project.iswildcarddomain %}
+							<div class="collapse" id="ssl-off">
+								{{ k.delete_zone(csrf_token, project.id, 'ssl_toggle', 'wanted', 0, project.domain,
+									pv_t('Turn off Let\'s Encrypt'),
+									pv_t('Deletes the certificate of the domain. Until a new one is issued, HTTPS shows a wrong or no certificate.'),
+									false, pv_t('Turn off Let\'s Encrypt')) }}
+							</div>
+						{% endif %}
 						{% if opt.use_ssl %}
 							<div class="collapse" id="ssl-edit">
 								<form method="post" class="pv-form pv-inset">
@@ -222,6 +242,14 @@
 										<div class="form-text" id="ssl-alias-help">{{ pv_t('Let\'s Encrypt does not work with a wildcard alias in Froxlor.') }}</div>
 										</div>
 									</div>
+									{% if project.letsencrypt %}
+										{# Collapsed: only needed when Let's Encrypt (or SSL) is turned off here. #}
+										<details class="mt-2">
+											<summary class="small">{{ pv_t('Turning off Let\'s Encrypt? Confirm the domain name') }}</summary>
+											<label class="form-label small mb-1 mt-1" for="ssl-confirm">{{ pv_t('To turn off Let\'s Encrypt (this deletes the certificate), type %s', '<strong>' ~ project.domain|e ~ '</strong>')|raw }}</label>
+											<input type="text" class="form-control form-control-sm" id="ssl-confirm" name="confirmation" autocomplete="off" spellcheck="false">
+										</details>
+									{% endif %}
 									<div class="d-flex align-items-center gap-2 flex-wrap mt-2">
 										<button type="submit" class="btn btn-sm btn-primary">{{ pv_t('Save') }}</button>
 										{{ k.delayed() }}
@@ -315,6 +343,7 @@
 									{% endif %}
 									{% if wp.integrity_checked_at %}
 										{% set ig = wp.integrity_details %}
+										<div class="small text-body-secondary mt-1">{{ pv_t('Self-report of the installation: core and plugin checks are run inside the website. “PHP in uploads” is determined by the server independently.') }}</div>
 										{% if wp.integrity_findings > 0 %}
 											{% set findings = [] %}
 											{% if wp.integrity_uploads %}{% set findings = findings|merge([wp.integrity_uploads == 1 ? pv_t('%d PHP file in uploads', wp.integrity_uploads) : pv_t('%d PHP files in uploads', wp.integrity_uploads)]) %}{% endif %}
@@ -363,6 +392,11 @@
 									{% endif %}
 								</div>
 
+								{% if wp.missing %}
+									<div class="small text-warning-emphasis">
+										<i class="fa-solid fa-triangle-exclamation me-1" aria-hidden="true"></i>{{ pv_t('not found any more since %s', wp.last_seen|date('d.m.Y')) }}
+									</div>
+								{% else %}
 								<div class="d-flex gap-1 flex-wrap pv-actions">
 									{% if wp.login_installed and wp.admin_users|length > 0 %}
 										<div class="dropdown">
@@ -421,6 +455,7 @@
 										<i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i>
 									</a>
 								</div>
+								{% endif %}
 							</div>
 
 							{% if wp.jobs|length > 0 %}
@@ -486,7 +521,7 @@
 								       aria-describedby="new-sub-help">
 							</div>
 						</div>
-						<div class="form-text" id="new-sub-help">{{ pv_t('Without a directory, Froxlor creates one named after the subdomain.') }} {{ k.delayed() }}</div>
+						<div class="form-text" id="new-sub-help">{{ pv_t('The directory is relative to %s, for example /shop.', '<code>' ~ project.customer_docroot|e ~ '</code>')|raw }} {{ pv_t('Without a directory, Froxlor creates one named after the subdomain.') }} {{ k.delayed() }}</div>
 						<button type="submit" class="btn btn-sm btn-primary mt-2">{{ pv_t('Create subdomain') }}</button>
 					</form>
 				</div>
@@ -501,12 +536,13 @@
 										{% if sub.deactivated %}<span class="badge text-bg-secondary ms-1">{{ pv_t('deactivated') }}</span>{% endif %}
 										{% if sub.letsencrypt %}<span class="badge bg-success-subtle text-success-emphasis border border-success-subtle fw-normal ms-1"><i class="fa-solid fa-lock me-1" aria-hidden="true"></i>Let's Encrypt</span>{% endif %}
 										{% set auto = ssl_auto[sub.id] ?? null %}
-										{% if auto and not sub.letsencrypt and auto.status != 'done' %}
-											<span class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle fw-normal ms-1"><i class="fa-solid fa-triangle-exclamation me-1" aria-hidden="true"></i>{{ ssl_auto_labels[auto.status] is defined ? pv_t(ssl_auto_labels[auto.status]) : auto.status }}</span>
+										{% if auto and auto.status != 'done' and (not sub.letsencrypt or auto.status == 'pending') %}
+											{% set pending = auto.status == 'pending' %}
+											<span class="badge {{ pending ? 'bg-info-subtle text-info-emphasis border border-info-subtle' : 'bg-warning-subtle text-warning-emphasis border border-warning-subtle' }} fw-normal ms-1"><i class="fa-solid {{ pending ? 'fa-hourglass-half' : 'fa-triangle-exclamation' }} me-1" aria-hidden="true"></i>{{ ssl_auto_labels[auto.status] is defined ? pv_t(ssl_auto_labels[auto.status]) : auto.status }}</span>
 										{% endif %}
 									</div>
-									{% if auto and not sub.letsencrypt and auto.status in ['failed', 'given_up'] and auto.message %}
-										<div class="small text-warning-emphasis text-break">{{ auto.message }}</div>
+									{% if auto and (not sub.letsencrypt or auto.status == 'pending') and auto.status in ['failed', 'given_up', 'disabled', 'pending'] and auto.message %}
+										<div class="small {{ auto.status == 'pending' ? 'text-info-emphasis' : 'text-warning-emphasis' }} text-break">{{ auto.message }}</div>
 									{% endif %}
 									<div class="small text-body-secondary text-break">
 										<i class="fa-solid {{ sub.is_redirect ? 'fa-share' : 'fa-folder' }} me-1" aria-hidden="true"></i>{{ sub.is_redirect ? pv_t('Redirect to %s', sub.documentroot) : sub.documentroot }}
@@ -670,7 +706,7 @@
 										<form method="post" class="pv-form d-flex align-items-center gap-2 mb-1">
 											{{ k.form_header(csrf_token, project.id, 'email_forward_delete') }}
 											<input type="hidden" name="emailid" value="{{ mail.id }}">
-											<input type="hidden" name="forwarderid" value="{{ w.index }}">
+											<input type="hidden" name="forwarder" value="{{ w.target }}">
 											<span class="small text-break flex-grow-1">{{ w.target }}</span>
 											<button type="submit" class="btn btn-sm btn-outline-danger" title="{{ pv_t('Remove forwarder') }}" aria-label="{{ pv_t('Remove forwarder to %s', w.target) }}">
 												<i class="fa-solid fa-xmark" aria-hidden="true"></i>

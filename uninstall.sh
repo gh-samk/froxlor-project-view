@@ -4,6 +4,9 @@
 #
 #   ./uninstall.sh /var/www/froxlor            remove the files only
 #   ./uninstall.sh /var/www/froxlor --purge    additionally drop the extension's tables
+#   ./uninstall.sh /var/www/froxlor --force    delete the files even if the teardown script
+#                                              (migrations/remove.php) could not run; only the
+#                                              default mail/webmail paths are still checked
 #
 # The webmail direct login (Dovecot master user, Roundcube plugin) is taken
 # down by migrations/remove.php, which runs from here.
@@ -19,10 +22,17 @@ umask 022
 
 TARGET="${1:-}"
 PURGE=0
-[[ "${2:-}" == "--purge" ]] && PURGE=1
+FORCE=0
+for opt in "${@:2}"; do
+	case "$opt" in
+		--purge) PURGE=1 ;;
+		--force) FORCE=1 ;;
+		*) echo "Unknown option: $opt" >&2; exit 1 ;;
+	esac
+done
 
 if [[ -z "$TARGET" ]] || [[ ! -f "$TARGET/lib/init.php" ]]; then
-	echo "Usage: ./uninstall.sh <froxlor-directory> [--purge]" >&2
+	echo "Usage: ./uninstall.sh <froxlor-directory> [--purge] [--force]" >&2
 	exit 1
 fi
 TARGET="$(cd "${TARGET%/}" && pwd -P)"
@@ -81,6 +91,52 @@ parents_safe() {
 	return 0
 }
 
+# Mail SNI and the webmail master access can only be taken down by remove.php, as root. If that did not
+# happen, deleting the files would leave them live (master password included): stop instead. Checked for the
+# default paths; remove.php itself checks the configured Roundcube path.
+abort_if_live() {
+	local leftover
+	for leftover in /etc/postfix/froxlor-project-view-sni /etc/dovecot/conf.d/99-zz-froxlor-project-view-sni.conf \
+		/etc/dovecot/conf.d/98-froxlor-project-view-sni.conf /etc/dovecot/conf.d/98-froxlor-project-view-master.conf \
+		/etc/dovecot/froxlor-project-view-master-users /var/lib/roundcube/plugins/froxlor_project_view_login; do
+		if [[ -e "$leftover" || -L "$leftover" ]]; then
+			echo "ERROR: $leftover is still set up and was not taken down ($1). Fix that and run this script again; the files stay in place." >&2
+			exit 1
+		fi
+	done
+}
+[[ $EUID -ne 0 ]] && abort_if_live "not started as root"
+REMOVE_OK=0
+
+echo "Database, customer sites and mail configuration (first: cron jobs off, then taken down, then the files)"
+if [[ -L "$TARGET/lib/userdata.inc.php" ]]; then
+	echo "  ERROR: lib/userdata.inc.php is a symbolic link; it is not read." >&2
+	echo "  Run by hand: DELETE FROM cronjobs_run WHERE module = 'ext/projectview';" >&2
+elif command -v php >/dev/null 2>&1 && [[ -r "$TARGET/lib/userdata.inc.php" ]]; then
+	# The output contains paths from customer data: strip control characters.
+	REMOVE_OPTS=()
+	[[ $PURGE -eq 1 ]] && REMOVE_OPTS+=(--purge)
+	# On a failure the files stay: the cron jobs may still be registered and would find no classes.
+	if ! php "$HERE/migrations/remove.php" "$TARGET" "${REMOVE_OPTS[@]+"${REMOVE_OPTS[@]}"}" </dev/null 2>&1 | sanitize_output; then
+		echo "  ERROR: the teardown did not finish (see above); the files stay in place. Fix the error and run this script again." >&2
+		exit 1
+	fi
+	REMOVE_OK=1
+else
+	echo "  Credentials not readable or php missing — please run by hand:" >&2
+	echo "    DELETE FROM cronjobs_run WHERE module = 'ext/projectview';" >&2
+fi
+
+if [[ $REMOVE_OK -eq 0 ]]; then
+	if [[ $FORCE -eq 0 ]]; then
+		echo "ERROR: the teardown script (migrations/remove.php) did not run, so cron jobs, mail SNI and the webmail master access are not taken down. The files stay in place." >&2
+		echo "Fix the cause (php, readable lib/userdata.inc.php) and run again, or use --force to delete the files anyway." >&2
+		exit 1
+	fi
+	abort_if_live "the teardown script did not run"
+fi
+
+echo
 echo "Removing files"
 for path in "${FILES[@]}"; do
 	if [[ -e "$TARGET/$path" || -L "$TARGET/$path" ]]; then
@@ -100,23 +156,6 @@ fi
 
 if [[ -d "$TARGET/cache" && ! -L "$TARGET/cache" ]]; then
 	as_owner find "$TARGET/cache" -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} + </dev/null 2>/dev/null || true
-fi
-
-echo
-echo "Database, customer sites and mail configuration"
-if [[ -L "$TARGET/lib/userdata.inc.php" ]]; then
-	echo "  ERROR: lib/userdata.inc.php is a symbolic link; it is not read." >&2
-	echo "  Run by hand: DELETE FROM cronjobs_run WHERE module = 'ext/projectview';" >&2
-elif command -v php >/dev/null 2>&1 && [[ -r "$TARGET/lib/userdata.inc.php" ]]; then
-	# The output contains paths from customer data: strip control characters.
-	if [[ $PURGE -eq 1 ]]; then
-		php "$HERE/migrations/remove.php" "$TARGET" --purge </dev/null 2>&1 | sanitize_output
-	else
-		php "$HERE/migrations/remove.php" "$TARGET" </dev/null 2>&1 | sanitize_output
-	fi
-else
-	echo "  Credentials not readable or php missing — please run by hand:" >&2
-	echo "    DELETE FROM cronjobs_run WHERE module = 'ext/projectview';" >&2
 fi
 
 echo

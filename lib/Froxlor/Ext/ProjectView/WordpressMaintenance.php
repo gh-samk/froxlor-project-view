@@ -21,11 +21,39 @@ class WordpressMaintenance
 	public const BACKUP_FILES_FILE = 'files.tar.gz';
 
 	/**
-	 * Space that must stay free on the backup file system, in bytes. A backup
-	 * never fills the disk beyond this reserve: each stream is capped to the
-	 * free space minus the reserve.
+	 * Smallest space that must stay free on the backup file system, in bytes.
+	 * The reserve is the larger of this and BACKUP_RESERVE_SHARE of the disk.
+	 * A backup never fills the disk beyond it: each stream is capped to the
+	 * free space minus the reserve, and to BACKUP_STREAM_MAX.
 	 */
 	public const BACKUP_RESERVE = 268435456;
+	public const BACKUP_RESERVE_SHARE = 0.10;
+	public const BACKUP_STREAM_MAX = 5368709120;
+
+	/**
+	 * Directories below wp-content that are not part of the files backup (and
+	 * not measured): uploads and caches, and the archives of the common backup
+	 * plugins (All-in-One WP Migration, UpdraftPlus, Duplicator, WPvivid) —
+	 * they can be as large as the site and are copies already.
+	 */
+	private const BACKUP_SKIP = ['uploads', 'cache', 'upgrade', 'ai1wm-backups', 'updraft', 'backups-dup-lite', 'backups-dup-pro', 'wpvividbackups'];
+
+	/**
+	 * Longest a job can legitimately run: every phase at its time limit, plus
+	 * 90 s per call for the kill grace, plus the HTTP checks. WordpressJobs
+	 * only calls a running job stuck after this (and a safety margin).
+	 * Counted for update_all: backup (du, db, tar), core (update, update-db),
+	 * plugins, themes, check (6 queries, 2 verify-checksums).
+	 */
+	public const MAX_RUNTIME = WordpressCli::QUERY_TIME_LIMIT + 2 * WordpressCli::TIME_LIMIT
+		+ self::CORE_UPDATE_TIME_LIMIT + WordpressCli::TIME_LIMIT
+		+ 2 * WordpressCli::TIME_LIMIT
+		+ 6 * WordpressCli::QUERY_TIME_LIMIT + 2 * self::VERIFY_TIME_LIMIT
+		+ 4 * 2 * self::PROBE_TIME_LIMIT + 10
+		+ 20 * 90;
+
+	/** Time limit for "wp core update": downloading and copying the core can take long on a slow disk. */
+	private const CORE_UPDATE_TIME_LIMIT = 1500;
 
 	/** Time limit for verify-checksums, which hashes every file and downloads checksums. */
 	private const VERIFY_TIME_LIMIT = 300;
@@ -58,6 +86,9 @@ class WordpressMaintenance
 		try {
 			// WP-CLI runs with --skip-plugins --skip-themes and never loads the
 			// updated code, so only the real web server shows a broken site.
+			if (!$this->cli->isolated()) {
+				$this->note(Lang::t('Note: systemd-run is not available. WordPress runs without a memory, process and lock-directory limit of its own.'));
+			}
 			$before = in_array($type, self::UPDATE_JOBS, true) ? $this->probe() : null;
 			switch ($type) {
 				case 'check':
@@ -315,10 +346,21 @@ class WordpressMaintenance
 
 	private function core(): void
 	{
-		$this->wp(['core', 'update']);
-		// After a core update the database schema may need to catch up;
-		// WordPress would otherwise demand it on the next admin page view.
-		$this->wp(['core', 'update-db']);
+		try {
+			$this->wp(['core', 'update'], true, true, self::CORE_UPDATE_TIME_LIMIT);
+			// After a core update the database schema may need to catch up;
+			// WordPress would otherwise demand it on the next admin page view.
+			$this->wp(['core', 'update-db']);
+		} catch (\Throwable $e) {
+			// An abort can leave half-copied core files and a .maintenance file.
+			$this->note(Lang::t(
+				'The core update did not finish. Core files in %1$s may be half copied, and a .maintenance file there keeps the site in maintenance mode (WordPress ignores it after 10 minutes). Repeating “Update WordPress core” completes the update; to go back, unpack %2$s in the installation as the customer and import %3$s.',
+				$this->cli->path(),
+				($this->backupPath ?? '?') . '/' . self::BACKUP_FILES_FILE,
+				($this->backupPath ?? '?') . '/' . self::BACKUP_DATABASE_FILE
+			));
+			throw $e;
+		}
 	}
 
 	/**
@@ -484,7 +526,7 @@ class WordpressMaintenance
 		);
 		if ($db['limit_exceeded']) {
 			$this->discardIncomplete($target);
-			throw new RuntimeException(Lang::t('The backup exceeded the available space (%s) and was discarded — nothing was updated.', self::bytes($limit)));
+			throw $this->exceeded($limit);
 		}
 		if ($db['code'] !== 0) {
 			if ($db['err'] !== '') {
@@ -498,16 +540,13 @@ class WordpressMaintenance
 		// may read anyway — if they redirect their installation directory to a
 		// foreign place, access fails instead of root packing foreign data.
 		// The archive goes to stdout; the target file in the root-owned
-		// directory is opened by the outer shell. Uploads and caches are left
-		// out: an update does not touch them, and they can be arbitrarily large.
+		// directory is opened by the outer shell. Uploads, caches and backup
+		// plugin archives are left out (BACKUP_SKIP): an update does not touch
+		// them, and they can be arbitrarily large.
 		// It runs in the verified installation directory (see WordpressCli).
 		$limit = $this->streamLimit($project);
 		$tar = $this->cli->asCustomer(
-			[
-				'tar', '-czf', '-',
-				'--exclude=./wp-content/uploads', '--exclude=./wp-content/cache', '--exclude=./wp-content/upgrade',
-				'.',
-			],
+			array_merge(['tar', '-czf', '-'], self::skipArguments(), ['.']),
 			null,
 			$target . '/' . self::BACKUP_FILES_FILE,
 			null,
@@ -515,7 +554,7 @@ class WordpressMaintenance
 		);
 		if ($tar['limit_exceeded']) {
 			$this->discardIncomplete($target);
-			throw new RuntimeException(Lang::t('The backup exceeded the available space (%s) and was discarded — nothing was updated.', self::bytes($limit)));
+			throw $this->exceeded($limit);
 		}
 		// Exit code 1 means for GNU tar: files changed while being read. That is
 		// normal for a live website.
@@ -547,13 +586,13 @@ class WordpressMaintenance
 			throw new RuntimeException(Lang::t('Could not determine the free space in %s — nothing was updated.', $project));
 		}
 		$du = $this->cli->asCustomer(
-			['du', '-sk', '--exclude=./wp-content/uploads', '--exclude=./wp-content/cache', '--exclude=./wp-content/upgrade', '.'],
+			array_merge(['du', '-sk'], self::skipArguments(), ['.']),
 			null,
 			null,
 			WordpressCli::QUERY_TIME_LIMIT
 		);
 		$size = $du['code'] === 0 ? (int)strtok($du['out'], " \t") * 1024 : 0;
-		$needed = 2 * $size + self::BACKUP_RESERVE;
+		$needed = 2 * $size + self::backupReserve($project);
 		if ($free < $needed) {
 			throw new RuntimeException(Lang::t(
 				'Not enough free space for the backup in %s: %s free, %s needed — nothing was updated.',
@@ -564,16 +603,47 @@ class WordpressMaintenance
 		}
 	}
 
-	/** The cap for the next backup stream: free space minus the reserve. */
+	/** The cap for the next backup stream: free space minus the reserve, at most BACKUP_STREAM_MAX. */
 	private function streamLimit(string $project): int
 	{
 		$free = @disk_free_space($project);
-		$limit = $free === false ? 0 : (int)$free - self::BACKUP_RESERVE;
-		if ($limit <= 0) {
+		if ($free === false) {
 			throw new RuntimeException(Lang::t('Could not determine the free space in %s — nothing was updated.', $project));
+		}
+		$reserve = self::backupReserve($project);
+		$limit = self::streamCap((float)$free, $reserve);
+		if ($limit <= 0) {
+			throw new RuntimeException(Lang::t('Not enough free space for the backup in %s: %s free, %s must stay free — nothing was updated.', $project, self::bytes((int)$free), self::bytes($reserve)));
 		}
 
 		return $limit;
+	}
+
+	private function exceeded(int $limit): RuntimeException
+	{
+		return new RuntimeException($limit >= self::BACKUP_STREAM_MAX
+			? Lang::t('The backup is larger than the maximum of %s per file and was discarded — nothing was updated. An installation this large cannot be updated with a backup by a job.', self::bytes($limit))
+			: Lang::t('The backup exceeded the available space (%s) and was discarded — nothing was updated.', self::bytes($limit)));
+	}
+
+	/** Free space minus reserve, capped to BACKUP_STREAM_MAX; 0 if nothing is left. */
+	public static function streamCap(float $free, int $reserve): int
+	{
+		return (int)max(0, min($free - $reserve, self::BACKUP_STREAM_MAX));
+	}
+
+	/** Reserve: the larger of BACKUP_RESERVE and BACKUP_RESERVE_SHARE of the disk. */
+	private static function backupReserve(string $directory): int
+	{
+		$total = @disk_total_space($directory);
+
+		return max(self::BACKUP_RESERVE, $total === false ? 0 : (int)($total * self::BACKUP_RESERVE_SHARE));
+	}
+
+	/** @return string[] tar/du arguments for BACKUP_SKIP */
+	private static function skipArguments(): array
+	{
+		return array_map(static fn(string $name) => '--exclude=./wp-content/' . $name, self::BACKUP_SKIP);
 	}
 
 	/**
